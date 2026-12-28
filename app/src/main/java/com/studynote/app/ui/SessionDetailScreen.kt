@@ -72,6 +72,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.studynote.app.ai.AiPolicy
 import com.studynote.app.ai.AiScheduler
+import com.studynote.app.ai.ServerSyncWorker
+import com.studynote.app.settings.AppSettings
 import com.studynote.app.ai.Transcriber
 import com.studynote.app.ai.objects
 import com.studynote.app.ai.strings
@@ -110,6 +112,18 @@ fun SessionDetailScreen(sessionId: Long, onBack: () -> Unit, openNote: (Int) -> 
     val player = remember { SessionAudioPlayer() }
     DisposableEffect(Unit) { onDispose { player.release() } }
     LaunchedEffect(Unit) { while (true) { blockReason = AiPolicy.blockReason(ctx); delay(15_000) } }
+    val connector = remember { AppSettings(ctx).let { it.connectorMode && it.serverLoggedIn } }
+    // Claude 커넥터 방식: 화면을 열 때 서버에 새 정리가 있는지 확인
+    LaunchedEffect(Unit) { if (connector) runCatching { ServerSyncWorker.sync(ctx) } }
+    val syncNow: () -> Unit = {
+        scope.launch {
+            val msg = try {
+                val n = ServerSyncWorker.sync(ctx)
+                if (n > 0) "Claude 의 정리를 가져왔습니다" else "아직 새 정리가 없습니다. Claude 에서 정리를 요청하세요"
+            } catch (e: Exception) { "서버에 연결하지 못했습니다: ${e.message}" }
+            android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
 
     val json = remember(result) { result?.let { runCatching { JSONObject(it.resultJson) }.getOrNull() } }
     val s = session ?: return
@@ -142,7 +156,7 @@ fun SessionDetailScreen(sessionId: Long, onBack: () -> Unit, openNote: (Int) -> 
         },
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            AiStatusBar(s.aiStatus, s.aiError, blockReason, hasResult = result != null) {
+            AiStatusBar(s.aiStatus, s.aiError, blockReason, hasResult = result != null, connector = connector, onSync = syncNow) {
                 scope.launch { AiScheduler.enqueueLecture(ctx, sessionId) }
             }
             val tabs = listOf("AI 정리", "필기 ${pages.size}", "칠판 ${photos.size}", "녹음 · 전사", "문제 ${questions.size}")
@@ -160,7 +174,7 @@ fun SessionDetailScreen(sessionId: Long, onBack: () -> Unit, openNote: (Int) -> 
                     4 -> QuizTab(questions, enabled = result != null,
                         onAnswer = { q, ok -> scope.launch { repo.db.study().updateQuestion(q.copy(lastResult = ok)) } },
                         onMore = { count, diff -> AiScheduler.enqueueMoreQuiz(ctx, sessionId, count, diff) },
-                        blockReason = blockReason)
+                        blockReason = blockReason, connector = connector)
                 }
             }
         }
@@ -180,10 +194,17 @@ fun SessionDetailScreen(sessionId: Long, onBack: () -> Unit, openNote: (Int) -> 
 }
 
 @Composable
-private fun AiStatusBar(status: String, error: String?, blockReason: String?, hasResult: Boolean, onRequest: () -> Unit) {
+private fun AiStatusBar(
+    status: String, error: String?, blockReason: String?, hasResult: Boolean,
+    connector: Boolean, onSync: () -> Unit, onRequest: () -> Unit,
+) {
     val (bg, text) = when (status) {
-        AiStatus.PROCESSING -> MaterialTheme.colorScheme.primaryContainer to "AI가 수업을 정리하고 있습니다… (녹음 전사 → 요약 → 문제 출제)"
-        AiStatus.QUEUED -> MaterialTheme.colorScheme.secondaryContainer to "AI 정리 예약됨 · ${error ?: blockReason ?: "곧 처리됩니다"}"
+        AiStatus.PROCESSING -> MaterialTheme.colorScheme.primaryContainer to
+            if (connector) "녹음을 전사하고 노트를 스터디노트 서버에 올리는 중…" else "AI가 수업을 정리하고 있습니다… (녹음 전사 → 요약 → 문제 출제)"
+        AiStatus.QUEUED -> MaterialTheme.colorScheme.secondaryContainer to
+            "${if (connector) "서버에 올리기 예약됨" else "AI 정리 예약됨"} · ${error ?: blockReason ?: "곧 처리됩니다"}"
+        AiStatus.WAITING -> MaterialTheme.colorScheme.secondaryContainer to
+            "노트를 서버에 올렸습니다 · ${error ?: ServerSyncWorker.WAITING_MESSAGE}"
         AiStatus.ERROR -> MaterialTheme.colorScheme.errorContainer to "AI 정리 실패: ${error ?: "알 수 없는 오류"}"
         AiStatus.DONE -> MaterialTheme.colorScheme.tertiaryContainer to "AI 정리 완료"
         else -> MaterialTheme.colorScheme.surfaceVariant to "아직 AI 정리를 하지 않았습니다. 수업 중에는 AI를 사용하지 않고, Wi-Fi 연결 시 처리합니다."
@@ -193,8 +214,17 @@ private fun AiStatusBar(status: String, error: String?, blockReason: String?, ha
         Icon(Icons.Default.AutoAwesome, null)
         Spacer(Modifier.width(8.dp))
         Text(text, Modifier.weight(1f))
+        if (connector && (status == AiStatus.WAITING || status == AiStatus.DONE)) {
+            TextButton(onClick = onSync) { Text("결과 확인") }
+        }
         if (status != AiStatus.PROCESSING && status != AiStatus.QUEUED) {
-            Button(onClick = onRequest) { Text(if (hasResult) "다시 정리" else "AI 정리 요청") }
+            Button(onClick = onRequest) {
+                Text(when {
+                    connector && status == AiStatus.WAITING -> "다시 올리기"
+                    connector -> if (hasResult) "다시 올려 정리" else "서버에 올리기"
+                    else -> if (hasResult) "다시 정리" else "AI 정리 요청"
+                })
+            }
         }
     }
 }
@@ -225,6 +255,15 @@ private fun SummaryTab(json: JSONObject?) {
                 terms.forEach { t ->
                     Text(t.optString("term"), fontWeight = FontWeight.SemiBold)
                     Text(t.optString("definition"), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(start = 12.dp, bottom = 6.dp))
+                }
+            }
+            val bookNotes = json.optJSONArray("bookNotes").objects()
+            if (bookNotes.isNotEmpty()) Section("교재에서 표기한 부분") {
+                bookNotes.forEach { b ->
+                    Text("“${b.optString("quote")}”", fontWeight = FontWeight.SemiBold)
+                    if (bookNotes.map { it.optString("book") }.distinct().size > 1)
+                        Text(b.optString("book"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline, modifier = Modifier.padding(start = 12.dp))
+                    Text(b.optString("note"), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(start = 12.dp, bottom = 6.dp))
                 }
             }
             Section("복습 계획") { MarkdownText(json.optString("reviewTips")) }
@@ -355,6 +394,7 @@ private fun QuizTab(
     onAnswer: (QuizQuestion, Boolean) -> Unit,
     onMore: (Int, String) -> Unit,
     blockReason: String?,
+    connector: Boolean,
 ) {
     var showMore by remember { mutableStateOf(false) }
     var requested by remember { mutableStateOf(false) }
@@ -366,7 +406,11 @@ private fun QuizTab(
                 Text("푼 문제 $answered / ${questions.size} · 정답 $correct", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                 Button(enabled = enabled, onClick = { showMore = true }) { Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(4.dp)); Text("문제 더 만들기") }
             }
-            if (requested) Text("새 문제 출제를 예약했습니다. ${blockReason ?: "곧 추가됩니다."}", color = MaterialTheme.colorScheme.secondary)
+            if (requested) Text(
+                if (connector) "Claude 에게 요청을 남겼습니다. Claude 에서 \"스터디노트에서 대기 중인 노트 정리해 줘\" 라고 하면 문제가 추가되고, 앱이 가져옵니다."
+                else "새 문제 출제를 예약했습니다. ${blockReason ?: "곧 추가됩니다."}",
+                color = MaterialTheme.colorScheme.secondary,
+            )
             if (!enabled) Text("AI 정리가 끝나면 문제가 출제됩니다.", color = MaterialTheme.colorScheme.outline)
         }
         itemsIndexed(questions, key = { _, q -> q.id }) { i, q -> QuizCard(i + 1, q, onAnswer) }
@@ -386,7 +430,8 @@ private fun QuizTab(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("쉬움", "보통", "어려움").forEach { d -> FilterChip(diff == d, { diff = d }, label = { Text(d) }) }
                     }
-                    Text("Wi-Fi에 연결되어 있고 수업 시간이 아닐 때 처리됩니다.", style = MaterialTheme.typography.bodySmall)
+                    Text(if (connector) "서버에 요청을 남기면 Claude 가 커넥터로 문제를 더합니다." else "Wi-Fi에 연결되어 있고 수업 시간이 아닐 때 처리됩니다.",
+                        style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = { Button(onClick = { onMore(count, diff); requested = true; showMore = false }) { Text("요청") } },

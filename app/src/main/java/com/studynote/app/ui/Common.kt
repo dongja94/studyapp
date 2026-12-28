@@ -24,6 +24,7 @@ fun aiStatusLabel(status: String): String = when (status) {
     AiStatus.PROCESSING -> "AI 정리 중"
     AiStatus.DONE -> "AI 정리됨"
     AiStatus.ERROR -> "AI 오류"
+    AiStatus.WAITING -> "Claude 정리 대기"
     else -> "정리 전"
 }
 

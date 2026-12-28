@@ -25,6 +25,7 @@ object AiStatus {
     const val PROCESSING = "PROCESSING"
     const val DONE = "DONE"
     const val ERROR = "ERROR"
+    const val WAITING = "WAITING"       // 서버에 올림, Claude 커넥터의 정리를 기다림
 }
 
 /** 한 번의 수업 = 한 권의 노트 (여러 페이지 + 녹음 + 사진) */
@@ -138,4 +139,65 @@ data class QuizQuestion(
     val explanation: String,
     val difficulty: String = "보통",
     val lastResult: Boolean? = null,
+)
+
+/** 수업(과목)에 등록한 교재 ebook. 같은 과목의 모든 노트에서 함께 본다 */
+@Entity(tableName = "ebooks", indices = [Index("subject")])
+data class Ebook(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val subject: String,
+    val title: String,
+    val author: String = "",
+    /** EbookFormat.EPUB | EbookFormat.PDF */
+    val format: String,
+    val path: String,
+    /** 책의 언어 (EPUB dc:language, 예: en). 원서 해석 때 번역 원문 언어로 쓴다 */
+    val language: String = "",
+    /** 원서: 문단 해석·단어 뜻 기능을 켠다 */
+    val isOriginal: Boolean = false,
+    /** 글자 크기 = 보기 폭 × fontScale. 폭에 비례하므로 화면 크기가 바뀌어도 줄바꿈과 펜 표기 위치가 같다 */
+    val fontScale: Float = 1f / 30f,
+    val lastPosition: Int = 0,
+    val lastOffset: Int = 0,
+    val addedAt: Long = System.currentTimeMillis(),
+)
+
+object EbookFormat {
+    const val EPUB = "EPUB"
+    const val PDF = "PDF"
+}
+
+/**
+ * 교재 위에 펜으로 한 표기. unit = EPUB 블록(문단) 번호 또는 PDF 쪽 번호.
+ * 좌표는 그 블록/쪽의 폭을 1000 으로 둔 단위라서 보기 크기와 상관없이 같은 곳에 그려진다.
+ */
+@Entity(
+    tableName = "ebook_marks",
+    primaryKeys = ["ebookId", "unit"],
+    foreignKeys = [ForeignKey(Ebook::class, ["id"], ["ebookId"], onDelete = ForeignKey.CASCADE)],
+)
+data class EbookMark(
+    val ebookId: Long,
+    val unit: Int,
+    /** EPUB 블록 앞부분 (책을 다시 읽어 번호가 어긋나도 같은 문단을 찾는 기준). PDF 는 "" */
+    val anchor: String,
+    val strokesJson: String,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+/**
+ * 어느 수업(노트)을 하면서 교재의 어느 블록/쪽에 표기했는지.
+ * 표기는 교재에 쌓이므로, AI 정리 때 이 수업에서 손댄 곳만 골라 보내는 데 쓴다.
+ */
+@Entity(
+    tableName = "ebook_mark_sessions",
+    primaryKeys = ["ebookId", "unit", "sessionId"],
+    foreignKeys = [ForeignKey(Ebook::class, ["id"], ["ebookId"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index("sessionId")],
+)
+data class EbookMarkSession(
+    val ebookId: Long,
+    val unit: Int,
+    val sessionId: Long,
+    val markedAt: Long = System.currentTimeMillis(),
 )

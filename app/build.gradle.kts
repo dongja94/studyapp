@@ -91,6 +91,10 @@ dependencies {
     // Claude API (공식 Java SDK)
     implementation("com.anthropic:anthropic-java:3.21.0")
 
+    // 교재 ebook: EPUB 파싱 + 원서 온디바이스 번역 (ebookreader 앱과 같은 구성)
+    implementation("org.jsoup:jsoup:1.18.3")
+    implementation("com.google.mlkit:translate:17.0.3")
+
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
 }

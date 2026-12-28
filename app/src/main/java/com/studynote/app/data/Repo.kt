@@ -1,9 +1,12 @@
 package com.studynote.app.data
 
 import android.content.Context
+import com.studynote.app.StudyApp
 import com.studynote.app.ai.AiScheduler
+import com.studynote.app.ai.StudyServer
 import com.studynote.app.audio.RecordingController
 import com.studynote.app.settings.AppSettings
+import kotlinx.coroutines.launch
 import java.io.File
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -57,6 +60,10 @@ class Repo(private val ctx: Context) {
         db.media().recordings(sessionId).forEach { File(it.path).delete() }
         db.media().photos(sessionId).forEach { File(it.path).delete() }
         File(ctx.filesDir, "transcripts/s$sessionId.txt").delete()
+        db.ebooks().forgetSession(sessionId)   // 교재 표기 자체는 교재에 남는다
+        // Claude 커넥터 방식으로 올린 노트도 서버에서 지운다 (실패해도 앱에서는 지움)
+        val settings = AppSettings(ctx)
+        if (settings.serverLoggedIn) StudyApp.appScope.launch { runCatching { StudyServer(settings).deleteNote(sessionId) } }
         db.sessions().delete(s)
     }
 

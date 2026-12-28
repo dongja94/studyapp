@@ -22,6 +22,39 @@ class AppSettings(context: Context) {
             prefs.edit().putString(KEY_API, if (value.isBlank()) null else encrypt(value.trim())).apply()
         }
 
+    /** AI 정리 방식: API(기기에서 Claude API 키로 바로) | CONNECTOR(스터디노트 서버에 올리고 Claude 커넥터가 정리) */
+    var aiMode: String
+        get() = prefs.getString("aiMode", MODE_API) ?: MODE_API
+        set(value) = prefs.edit().putString("aiMode", value).apply()
+
+    val connectorMode get() = aiMode == MODE_CONNECTOR
+
+    var serverUrl: String
+        get() = prefs.getString("serverUrl", DEFAULT_SERVER) ?: DEFAULT_SERVER
+        set(value) = prefs.edit().putString("serverUrl", value.trim().trimEnd('/').ifBlank { DEFAULT_SERVER }).apply()
+
+    /** 스터디노트 서버 로그인 토큰 (Keystore 암호화) */
+    var serverToken: String
+        get() = prefs.getString(KEY_SERVER_TOKEN, null)?.let { decrypt(it) } ?: ""
+        set(value) {
+            prefs.edit().putString(KEY_SERVER_TOKEN, if (value.isBlank()) null else encrypt(value)).apply()
+        }
+
+    var serverUser: String
+        get() = prefs.getString("serverUser", "") ?: ""
+        set(value) = prefs.edit().putString("serverUser", value).apply()
+
+    val serverLoggedIn get() = serverToken.isNotBlank()
+
+    /** 이 기기 설치를 구별하는 번호 (서버의 노트 번호 = 설치 번호-수업 번호) */
+    val installId: String
+        get() = prefs.getString("installId", null) ?: java.util.UUID.randomUUID().toString().replace("-", "").take(12)
+            .also { prefs.edit().putString("installId", it).apply() }
+
+    /** 서버에서 가져온 정리의 판 번호 (새 판이 있을 때만 다시 받는다) */
+    fun syncedVersion(sessionId: Long): Int = prefs.getInt("srvver_$sessionId", 0)
+    fun setSyncedVersion(sessionId: Long, v: Int) = prefs.edit().putInt("srvver_$sessionId", v).apply()
+
     var model: String
         get() = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
         set(value) = prefs.edit().putString("model", value.ifBlank { DEFAULT_MODEL }).apply()
@@ -92,6 +125,10 @@ class AppSettings(context: Context) {
     companion object {
         const val DEFAULT_MODEL = "claude-opus-5-5"
         private const val KEY_API = "apiKeyEnc"
+        private const val KEY_SERVER_TOKEN = "serverTokenEnc"
+        const val MODE_API = "API"
+        const val MODE_CONNECTOR = "CONNECTOR"
+        const val DEFAULT_SERVER = "https://studynote.begentgroup.com"
         private const val ALIAS = "studynote_api_key"
     }
 }

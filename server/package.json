@@ -1,0 +1,9 @@
+{
+  "name": "studynote-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "스터디노트 서버: 계정 관리, 수업 노트 보관, Claude 커넥터(MCP)로 정리 받기 (의존성 없음, Node 24)",
+  "scripts": { "start": "node --no-warnings=ExperimentalWarning server/index.js" },
+  "engines": { "node": ">=24" }
+}

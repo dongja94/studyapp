@@ -17,11 +17,8 @@ import com.anthropic.errors.BadRequestException
 import com.anthropic.errors.PermissionDeniedException
 import com.anthropic.errors.UnauthorizedException
 import com.studynote.app.R
-import com.studynote.app.data.AiResult
 import com.studynote.app.data.AiStatus
 import com.studynote.app.data.AppDatabase
-import com.studynote.app.data.Flashcard
-import com.studynote.app.data.QuizQuestion
 import com.studynote.app.note.InkCodec
 import com.studynote.app.note.InkRenderer
 import com.studynote.app.settings.AppSettings
@@ -35,8 +32,9 @@ import java.time.LocalDate
 /**
  * Wi-Fi 연결 + 수업이 끝난 뒤에 실행되는 AI 처리 작업.
  *  1) 녹음 → 기기 내 음성인식으로 전사 (결과는 캐시해 재시도 시 재사용)
- *  2) 필기 페이지 렌더링 + 칠판 사진 + 전사본을 Claude 로 보내 정리
+ *  2) 필기 페이지 렌더링 + 칠판 사진 + 교재 표기 + 전사본을 Claude 로 보내 정리
  *  3) 요약/핵심/용어/복습카드/퀴즈 저장
+ * Claude 커넥터 방식이면 2) 대신 같은 자료를 스터디노트 서버에 올리고, Claude 가 서버에서 정리하면 ServerSyncWorker 가 가져온다.
  */
 class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     private val db = AppDatabase.get(ctx)
@@ -51,12 +49,12 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
         // (Wi-Fi 조건은 WorkManager 제약으로 이미 보장됨)
         AiPolicy.blockReason(applicationContext, checkNetwork = false)?.let { reason ->
             if (kind == AiScheduler.KIND_LECTURE) db.sessions().setAiStatus(sessionId, AiStatus.QUEUED, reason)
-            val delay = if (settings.apiKey.isBlank()) 60L else AiPolicy.deferMinutes(applicationContext)
+            val delay = if (!AiPolicy.configured(settings)) 60L else AiPolicy.deferMinutes(applicationContext)
             AiScheduler.defer(applicationContext, inputData, delay)
             return Result.success()
         }
 
-        fg("수업 내용을 AI로 정리하는 중…")
+        fg(if (settings.connectorMode) "노트를 스터디노트 서버에 올리는 중…" else "수업 내용을 AI로 정리하는 중…")
 
         return try {
             when (kind) {
@@ -70,6 +68,11 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
             fail(sessionId, kind, "API 사용 권한이 없습니다: ${e.message}")
         } catch (e: BadRequestException) {
             fail(sessionId, kind, "요청 오류: ${e.message}")
+        } catch (e: ServerException) {
+            if (e.status >= 500 || e.status == 429) retryOrFail(sessionId, kind, "스터디노트 서버 오류(${e.status}), 잠시 후 다시 올립니다")
+            else fail(sessionId, kind, e.message ?: "서버 오류")
+        } catch (e: java.io.IOException) {
+            retryOrFail(sessionId, kind, "네트워크 오류, Wi-Fi 연결 시 다시 올립니다")
         } catch (e: AiRefusedException) {
             fail(sessionId, kind, e.message ?: "거절됨")
         } catch (e: AnthropicServiceException) {
@@ -140,42 +143,51 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
                 inputs += LectureInput.Image(bmp, png = false)
                 imageCount++
             }
+            // 이 수업 중 교재에 한 표기 (필기·사진 다음 순서, 남은 이미지 수 안에서)
+            val book = EbookMarkInputs.build(applicationContext, sessionId, minOf(MAX_BOOK_IMAGES, MAX_IMAGES - imageCount))
+            inputs += book.inputs
+            imageCount += book.images
         }
         inputs += LectureInput.Text(
             if (transcript.isNotBlank()) "<transcript>\n$transcript\n</transcript>"
             else "(이 수업은 녹음 전사본이 없습니다. 필기와 칠판 사진만으로 정리하세요.)"
         )
         if (imageCount == 0 && transcript.isBlank()) {
-            throw IllegalStateException("정리할 필기, 사진, 녹음이 없습니다.")
+            throw IllegalStateException("정리할 필기, 사진, 교재 표기, 녹음이 없습니다.")
         }
 
-        // 3) Claude 호출
+        // 3-a) Claude 커넥터 방식: 서버에 올리고 Claude 의 정리를 기다린다
+        if (settings.connectorMode) {
+            fg("노트를 스터디노트 서버에 올리는 중…")
+            val note = StudyServer(settings).uploadNote(
+                sessionId, session.subject, session.title, LocalDate.ofEpochDay(session.dateEpochDay).toString(), inputs,
+            )
+            if (note.optString("status") == "done" && note.optInt("version") <= settings.syncedVersion(sessionId)) {
+                // 같은 내용을 다시 올렸고 정리도 이미 받았다
+                db.sessions().setAiStatus(sessionId, AiStatus.DONE)
+            } else {
+                db.sessions().setAiStatus(sessionId, AiStatus.WAITING, ServerSyncWorker.WAITING_MESSAGE)
+                ServerSyncWorker.syncNow(applicationContext)
+            }
+            ServerSyncWorker.schedulePeriodic(applicationContext)
+            return
+        }
+
+        // 3-b) API 키 방식: Claude 호출 후 저장
         val json = withContext(Dispatchers.IO) {
             ClaudeService(settings.apiKey, settings.model).summarizeLecture(inputs)
         }
-        val root = JSONObject(json)
-
-        // 4) 저장
-        db.study().putResult(AiResult(sessionId, json, transcript, settings.model))
-        val today = LocalDate.now().toEpochDay()
-        db.study().deleteCards(sessionId)
-        db.study().insertCards(root.optJSONArray("flashcards").objects().map {
-            Flashcard(sessionId = sessionId, subject = session.subject, front = it.getString("front"),
-                back = it.getString("back"), box = 1, dueEpochDay = today + 1)
-        })
-        db.study().deleteQuestions(sessionId)
-        db.study().insertQuestions(parseQuiz(sessionId, root.optJSONArray("quiz")))
-        val aiTitle = root.optString("title")
-        val updated = db.sessions().get(sessionId)!!
-        db.sessions().update(
-            updated.copy(
-                title = if (aiTitle.isNotBlank() && updated.title.startsWith(updated.subject)) aiTitle else updated.title,
-                aiStatus = AiStatus.DONE, aiError = null,
-            )
-        )
+        LectureResults.apply(applicationContext, sessionId, json, transcript, settings.model)
     }
 
     private suspend fun moreQuiz(sessionId: Long) {
+        if (settings.connectorMode) {
+            // Claude 가 list_notes 에서 요청을 보고 add_quiz 로 문제를 더하면 ServerSyncWorker 가 가져온다
+            val count = inputData.getInt("count", 5)
+            StudyServer(settings).requestMoreQuiz(sessionId, count, inputData.getString("difficulty") ?: "보통")
+            ServerSyncWorker.schedulePeriodic(applicationContext)
+            return
+        }
         val result = db.study().result(sessionId) ?: throw IllegalStateException("먼저 수업 정리를 완료하세요.")
         val existing = db.study().questions(sessionId).map { it.question }
         val count = inputData.getInt("count", 5)
@@ -183,20 +195,7 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
         val json = withContext(Dispatchers.IO) {
             ClaudeService(settings.apiKey, settings.model).moreQuiz(result.resultJson, existing, count, difficulty)
         }
-        db.study().insertQuestions(parseQuiz(sessionId, JSONObject(json).optJSONArray("quiz")))
-    }
-
-    private fun parseQuiz(sessionId: Long, arr: JSONArray?): List<QuizQuestion> = arr.objects().map {
-        QuizQuestion(
-            sessionId = sessionId,
-            type = it.optString("type", "short_answer"),
-            question = it.getString("question"),
-            choicesJson = (it.optJSONArray("choices") ?: JSONArray()).toString(),
-            answerIndex = it.optInt("answerIndex", -1),
-            answer = it.optString("answer"),
-            explanation = it.optString("explanation"),
-            difficulty = it.optString("difficulty", "보통"),
-        )
+        db.study().insertQuestions(LectureResults.parseQuiz(sessionId, JSONObject(json).optJSONArray("quiz")))
     }
 
     /** 녹음 전체 전사 (캐시 파일이 있으면 재사용) */
@@ -253,6 +252,7 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
 
     companion object {
         private const val MAX_IMAGES = 90
+        private const val MAX_BOOK_IMAGES = 30
     }
 }
 

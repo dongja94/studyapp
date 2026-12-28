@@ -1,0 +1,641 @@
+package com.studynote.app.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.automirrored.filled.LibraryBooks
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.TextDecrease
+import androidx.compose.material.icons.filled.TextIncrease
+import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalIconToggleButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.studynote.app.StudyApp
+import com.studynote.app.data.AppDatabase
+import com.studynote.app.data.Ebook
+import com.studynote.app.data.EbookFormat
+import com.studynote.app.data.Flashcard
+import com.studynote.app.ebook.Block
+import com.studynote.app.ebook.EbookMarks
+import com.studynote.app.ebook.EbookStore
+import com.studynote.app.ebook.EpubContent
+import com.studynote.app.ebook.EpubParser
+import com.studynote.app.ebook.MarkPen
+import com.studynote.app.ebook.Speaker
+import com.studynote.app.ebook.TranslatorService
+import com.studynote.app.ebook.anchor
+import com.studynote.app.ebook.markable
+import com.studynote.app.ebook.resolve
+import com.studynote.app.ebook.sentenceAround
+import com.studynote.app.ebook.wordRangeAt
+import com.studynote.app.note.Tool
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.time.LocalDate
+import kotlin.math.roundToInt
+
+private val PANE_BG = Color(0xFFFBFAF7)
+private val TRANS_BG = Color(0xFFEAF3EE)
+private val WORD_HL = Color(0x66F2B84B)
+
+private sealed interface Trans {
+    data object Loading : Trans
+    data class Done(val text: String) : Trans
+    data class Error(val message: String) : Trans
+}
+
+/** 노트에서 펜 표기에 쓰는 지금 도구 (필기 도구 줄과 같은 펜·색·굵기) */
+data class NotePen(val tool: Tool, val argb: Int, val width: Float, val penOnly: Boolean)
+
+/**
+ * 필기 화면 옆에 펼치는 교재 ebook.
+ *  - S펜으로 교재 위에 바로 표기 (필기 도구의 펜/형광펜/지우개와 색·굵기를 그대로 씀)
+ *  - 손가락: 스크롤, 단어 탭 → 뜻, 길게 누르기 → 문단 메뉴 (해석·단어·노트에 옮겨 쓰기)
+ */
+@Composable
+fun EbookPane(
+    subject: String,
+    sessionId: Long,
+    pen: NotePen,
+    onQuote: (String) -> Unit,
+    onManage: () -> Unit,
+    onCycleWidth: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val ctx = LocalContext.current
+    val dao = remember { AppDatabase.get(ctx).ebooks() }
+    val prefs = remember { ctx.getSharedPreferences("ebook_pane", Context.MODE_PRIVATE) }
+    val books by remember(subject) { dao.observeForSubject(subject) }.collectAsState(null)
+    var selectedId by remember(subject) { mutableLongStateOf(prefs.getLong("last_$subject", -1L)) }
+    var markOn by remember { mutableStateOf(prefs.getBoolean("markOn", true)) }
+    val list = books
+    val book = list?.firstOrNull { it.id == selectedId } ?: list?.firstOrNull()
+
+    val header: @Composable (@Composable RowScope.() -> Unit) -> Unit = { extra ->
+        PaneHeader(
+            book = book, books = list.orEmpty(),
+            onSelect = { selectedId = it.id; prefs.edit().putLong("last_$subject", it.id).apply() },
+            markOn = markOn,
+            onMarkOn = { markOn = it; prefs.edit().putBoolean("markOn", it).apply() },
+            extra = extra, onManage = onManage, onCycleWidth = onCycleWidth, onClose = onClose,
+        )
+    }
+
+    Surface(modifier, color = PANE_BG, shadowElevation = 2.dp) {
+        Column(Modifier.fillMaxSize()) {
+            when {
+                list == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                book == null -> {
+                    header {}
+                    Column(
+                        Modifier.fillMaxSize().padding(24.dp),
+                        verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text("$subject 교재가 없습니다", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = onManage) { Text("교재 ebook 등록") }
+                    }
+                }
+                else -> key(book.id) {
+                    val markPen = { hlFactor: Float ->
+                        MarkPen(
+                            enabled = markOn, fingerDraws = !pen.penOnly, tool = pen.tool, color = pen.argb,
+                            width = if (pen.tool == Tool.HIGHLIGHTER) pen.width * hlFactor else pen.width,
+                        )
+                    }
+                    if (book.format == EbookFormat.PDF) PdfPane(book, sessionId, markPen(4f), header)
+                    else EpubPane(book, subject, sessionId, markPen(8f), onQuote, header)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PaneHeader(
+    book: Ebook?,
+    books: List<Ebook>,
+    onSelect: (Ebook) -> Unit,
+    markOn: Boolean,
+    onMarkOn: (Boolean) -> Unit,
+    extra: @Composable RowScope.() -> Unit,
+    onManage: () -> Unit,
+    onCycleWidth: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        var pick by remember { mutableStateOf(false) }
+        Box(Modifier.weight(1f)) {
+            Row(
+                Modifier.clickable(enabled = books.size > 1) { pick = true }.padding(horizontal = 8.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    book?.title ?: "교재", style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+                )
+                if (books.size > 1) Icon(Icons.Default.ArrowDropDown, "교재 바꾸기")
+            }
+            DropdownMenu(expanded = pick, onDismissRequest = { pick = false }) {
+                books.forEach { b ->
+                    DropdownMenuItem(
+                        text = { Text(b.title, fontWeight = if (b.id == book?.id) FontWeight.Bold else FontWeight.Normal) },
+                        onClick = { pick = false; onSelect(b) },
+                    )
+                }
+            }
+        }
+        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            extra()
+            if (book != null) FilledTonalIconToggleButton(checked = markOn, onCheckedChange = onMarkOn) {
+                Icon(Icons.Default.Draw, if (markOn) "S펜 표기 켜짐" else "S펜 표기 꺼짐")
+            }
+            IconButton(onClick = onCycleWidth) { Icon(Icons.Default.SwapHoriz, "교재 폭 바꾸기") }
+            IconButton(onClick = onManage) { Icon(Icons.AutoMirrored.Filled.LibraryBooks, "교재 관리") }
+            IconButton(onClick = onClose) { Icon(Icons.Default.Close, "교재 닫기") }
+        }
+    }
+    HorizontalDivider()
+}
+
+/** 읽던 위치를 1초 뒤·닫을 때 저장 */
+@Composable
+private fun SavePosition(bookId: Long, state: LazyListState) {
+    val ctx = LocalContext.current
+    val dao = remember { AppDatabase.get(ctx).ebooks() }
+    LaunchedEffect(bookId) {
+        snapshotFlow { state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset }.collectLatest { (i, o) ->
+            delay(1000); dao.savePosition(bookId, i, o)
+        }
+    }
+    DisposableEffect(bookId) {
+        onDispose {
+            val i = state.firstVisibleItemIndex; val o = state.firstVisibleItemScrollOffset
+            StudyApp.appScope.launch { dao.savePosition(bookId, i, o) }
+        }
+    }
+}
+
+// ───────────────────────── EPUB ─────────────────────────
+
+@Composable
+private fun EpubPane(
+    book: Ebook,
+    subject: String,
+    sessionId: Long,
+    pen: MarkPen,
+    onQuote: (String) -> Unit,
+    header: @Composable (@Composable RowScope.() -> Unit) -> Unit,
+) {
+    val ctx = LocalContext.current
+    val result by produceState<Result<EpubContent>?>(null, book.id) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { EpubParser.parse(File(book.path), EbookStore(ctx).imageDir(book.id)) }
+        }
+    }
+    val r = result
+    val content = r?.getOrNull()
+    when {
+        r == null -> { header {}; Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
+        content == null || content.blocks.isEmpty() -> {
+            header {}
+            Text(
+                "교재를 열 수 없습니다\n${r.exceptionOrNull()?.message ?: "표시할 내용이 없습니다"}",
+                color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp),
+            )
+        }
+        else -> EpubBody(book, content, subject, sessionId, pen, onQuote, header)
+    }
+}
+
+@Composable
+private fun EpubBody(
+    book: Ebook,
+    content: EpubContent,
+    subject: String,
+    sessionId: Long,
+    pen: MarkPen,
+    onQuote: (String) -> Unit,
+    header: @Composable (@Composable RowScope.() -> Unit) -> Unit,
+) {
+    val ctx = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val dao = remember { AppDatabase.get(ctx).ebooks() }
+    val blocks = content.blocks
+    val language = book.language.ifBlank { content.language }
+    val original = book.isOriginal
+
+    val marks = remember(book.id, sessionId) { EbookMarks(book.id, sessionId, dao) }
+    LaunchedEffect(book.id) { marks.load { u, a -> blocks.resolve(u, a) } }
+    val listState = rememberLazyListState(book.lastPosition.coerceIn(0, blocks.size - 1), book.lastOffset)
+    SavePosition(book.id, listState)
+
+    var translateAll by remember { mutableStateOf(false) }
+    val opened = remember { mutableStateMapOf<Int, Boolean>() }
+    val translations = remember { mutableStateMapOf<Int, Trans>() }
+    var menuAt by remember { mutableStateOf<Int?>(null) }
+    var wordsFor by remember { mutableStateOf<Int?>(null) }
+    var word by remember { mutableStateOf<Triple<Int, IntRange, String>?>(null) } // 블록, 범위, 문장
+    var lookup by remember { mutableStateOf<Pair<String, String>?>(null) }        // 단어, 문장
+    val downloading by TranslatorService.downloading.collectAsState()
+    val speaker = remember(language) { Speaker(ctx, language) }
+    DisposableEffect(speaker) { onDispose { speaker.shutdown() } }
+
+    fun translate(i: Int) {
+        val text = (blocks.getOrNull(i) as? Block.Para)?.text ?: (blocks.getOrNull(i) as? Block.Heading)?.text ?: return
+        translations[i] = Trans.Loading
+        scope.launch {
+            translations[i] = try { Trans.Done(TranslatorService.translate(text, language)) } catch (e: Exception) { Trans.Error(e.message ?: "번역 실패") }
+        }
+    }
+
+    // 글자 크기 = 문단 폭 × fontScale (폭에 비례해야 화면 크기가 바뀌어도 줄바꿈과 표기 위치가 그대로)
+    val denom = (1f / book.fontScale).roundToInt()
+    fun changeFont(newDenom: Int) {
+        if (!marks.isEmpty) {
+            Toast.makeText(ctx, "교재에 표기가 있으면 글자 크기를 바꿀 수 없습니다 (표기 위치가 어긋나므로)", Toast.LENGTH_LONG).show()
+            return
+        }
+        scope.launch { dao.update(book.copy(fontScale = 1f / newDenom.coerceIn(18, 48))) }
+    }
+
+    header {
+        if (content.chapters.size > 1) {
+            var toc by remember { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { toc = true }) { Icon(Icons.AutoMirrored.Filled.List, "목차") }
+                DropdownMenu(expanded = toc, onDismissRequest = { toc = false }, modifier = Modifier.heightIn(max = 480.dp)) {
+                    val cur = listState.firstVisibleItemIndex
+                    val curCh = content.chapters.indexOfLast { it.startIndex <= cur }
+                    content.chapters.forEachIndexed { k, ch ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    ch.title, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 320.dp),
+                                    fontWeight = if (k == curCh) FontWeight.Bold else FontWeight.Normal,
+                                )
+                            },
+                            onClick = { toc = false; scope.launch { listState.scrollToItem(ch.startIndex) } },
+                        )
+                    }
+                }
+            }
+        }
+        if (original) FilledTonalIconToggleButton(checked = translateAll, onCheckedChange = { translateAll = it }) {
+            Icon(Icons.Default.Translate, if (translateAll) "모든 문단 해석 숨기기" else "모든 문단 해석 보기")
+        }
+        IconButton(onClick = { changeFont(denom + 3) }) { Icon(Icons.Default.TextDecrease, "글자 작게") }
+        IconButton(onClick = { changeFont(denom - 3) }) { Icon(Icons.Default.TextIncrease, "글자 크게") }
+    }
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val padH = 18.dp
+        val blockWidthPx = with(density) { (maxWidth - padH * 2).toPx() }.coerceAtLeast(100f)
+        val fontSp = with(density) { (blockWidthPx * book.fontScale).toSp() }
+        val body = TextStyle(
+            fontSize = fontSp, lineHeight = fontSp * 1.6f, fontFamily = FontFamily.Serif, color = Color(0xFF1F1F1F),
+        )
+        fun styleFor(b: Block): TextStyle = if (b is Block.Heading) {
+            val s = when (b.level) { 1 -> 1.45f; 2 -> 1.3f; 3 -> 1.18f; else -> 1.08f }
+            body.copy(fontSize = fontSp * s, lineHeight = fontSp * s * 1.3f, fontWeight = FontWeight.Bold)
+        } else body
+        val paraGapPx = blockWidthPx * book.fontScale * 0.8f
+        val paraGap = with(density) { paraGapPx.toDp() }
+
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(start = padH, end = padH, top = 12.dp, bottom = 48.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            itemsIndexed(blocks) { i, block ->
+                val strokes = marks.strokes[i].orEmpty()
+                val onStrokes = { l: List<com.studynote.app.note.Stroke> -> marks.set(i, block.anchor(), l) }
+                when (block) {
+                    is Block.Image -> BookImage(
+                        block.path, Modifier.padding(vertical = paraGap / 2),
+                    ) { m -> m.markable(strokes, pen, onStrokes, onLongPress = { menuAt = i }) }
+                    is Block.Para, is Block.Heading -> {
+                        val text = if (block is Block.Para) block.text else (block as Block.Heading).text
+                        Column(Modifier.padding(top = if (block is Block.Heading) paraGap else 0.dp, bottom = paraGap)) {
+                            Box {
+                                var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+                                val sel = word?.takeIf { it.first == i }?.second
+                                val annotated = remember(text, sel) {
+                                    buildAnnotatedString {
+                                        append(text)
+                                        if (sel != null && sel.last < text.length) addStyle(SpanStyle(background = WORD_HL), sel.first, sel.last + 1)
+                                    }
+                                }
+                                Text(
+                                    annotated, style = styleFor(block), onTextLayout = { layout = it },
+                                    modifier = Modifier.fillMaxWidth().markable(
+                                        strokes, pen, onStrokes,
+                                        onTap = if (!original) null else { pos ->
+                                            layout?.let { l ->
+                                                val off = l.getOffsetForPosition(pos)
+                                                val line = l.getLineForOffset(off)
+                                                val inLine = pos.x <= l.getLineRight(line) + 12f && pos.x >= l.getLineLeft(line) - 12f
+                                                val range = if (inLine) wordRangeAt(text, off) else null
+                                                if (range != null) {
+                                                    val sentence = sentenceAround(text, range)
+                                                    word = Triple(i, range, sentence)
+                                                    lookup = text.substring(range.first, range.last + 1) to sentence
+                                                }
+                                            }
+                                        },
+                                        onLongPress = { menuAt = i },
+                                    ),
+                                )
+                                DropdownMenu(expanded = menuAt == i, onDismissRequest = { menuAt = null }) {
+                                    if (original && !translateAll) DropdownMenuItem(
+                                        text = { Text(if (opened[i] == true) "해석 숨기기" else "해석 보기") },
+                                        onClick = { menuAt = null; if (opened[i] == true) opened.remove(i) else opened[i] = true },
+                                    )
+                                    if (original) DropdownMenuItem(text = { Text("이 문단의 단어 보기") }, onClick = { menuAt = null; wordsFor = i })
+                                    DropdownMenuItem(text = { Text("노트에 옮겨 쓰기") }, onClick = { menuAt = null; onQuote(text) })
+                                    (translations[i] as? Trans.Done)?.let { t ->
+                                        DropdownMenuItem(text = { Text("해석을 노트에 옮겨 쓰기") }, onClick = { menuAt = null; onQuote(t.text) })
+                                    }
+                                    if (strokes.isNotEmpty()) DropdownMenuItem(
+                                        text = { Text("이 문단 표기 지우기", color = MaterialTheme.colorScheme.error) },
+                                        onClick = { menuAt = null; marks.set(i, block.anchor(), emptyList()) },
+                                    )
+                                }
+                            }
+                            if (original && (translateAll || opened[i] == true)) {
+                                LaunchedEffect(i) { if (translations[i] == null) translate(i) }
+                                TranslationBox(translations[i] ?: Trans.Loading, fontSp.value) { translate(i) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 진행률 / 번역 모델 상태
+        val progress by remember(blocks.size) {
+            derivedStateOf { if (blocks.size <= 1) 100 else listState.firstVisibleItemIndex * 100 / (blocks.size - 1) }
+        }
+        Row(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (downloading) {
+                CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                Spacer(Modifier.width(6.dp))
+                Text("번역 모델 내려받는 중 (최초 1회)", fontSize = 11.sp, color = Color.Gray)
+            }
+            Spacer(Modifier.weight(1f))
+            Surface(color = PANE_BG.copy(alpha = 0.9f), shape = RoundedCornerShape(10.dp)) {
+                Text("$progress%", fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+            }
+        }
+    }
+
+    lookup?.let { (w, sentence) ->
+        EbookWordSheet(
+            word = w, sentence = sentence, language = language, speaker = speaker,
+            onSaveCard = { front, back ->
+                StudyApp.appScope.launch {
+                    AppDatabase.get(ctx).study().insertCards(
+                        listOf(Flashcard(sessionId = sessionId, subject = subject, front = front, back = back, dueEpochDay = LocalDate.now().toEpochDay() + 1))
+                    )
+                }
+                Toast.makeText(ctx, "복습 카드에 추가했습니다 (내일 복습)", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { lookup = null; word = null; speaker.stop() },
+        )
+    }
+    wordsFor?.let { i ->
+        val text = (blocks.getOrNull(i) as? Block.Para)?.text ?: (blocks.getOrNull(i) as? Block.Heading)?.text.orEmpty()
+        ParagraphWordsSheet(
+            text = text, language = language,
+            onWord = { w -> wordsFor = null; lookup = w to sentenceAroundWord(text, w) },
+            onDismiss = { wordsFor = null },
+        )
+    }
+}
+
+/** 단어 목록에서 고른 단어가 들어 있는 문장 */
+private fun sentenceAroundWord(text: String, w: String): String {
+    val idx = text.indexOf(w, ignoreCase = true)
+    return if (idx < 0) "" else sentenceAround(text, idx until idx + w.length)
+}
+
+@Composable
+private fun TranslationBox(state: Trans, fontSize: Float, onRetry: () -> Unit) {
+    Surface(color = TRANS_BG, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+        Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            when (state) {
+                Trans.Loading -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("해석 중…", color = Color.Gray, fontSize = (fontSize * 0.85f).sp)
+                }
+                is Trans.Done -> Text(state.text, fontSize = (fontSize * 0.88f).sp, lineHeight = (fontSize * 0.88f * 1.55f).sp, color = Color(0xFF26443A))
+                is Trans.Error -> Text(
+                    "${state.message} · 눌러서 다시 시도", color = MaterialTheme.colorScheme.error, fontSize = 13.sp,
+                    modifier = Modifier.clickable(onClick = onRetry),
+                )
+            }
+        }
+    }
+}
+
+/** EPUB 안의 그림 (폭에 맞춰 줄여 읽음) */
+@Composable
+private fun BookImage(path: String, modifier: Modifier, mark: (Modifier) -> Modifier) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val maxPx = constraints.maxWidth.coerceAtLeast(1)
+        val bmp by produceState<Bitmap?>(null, path, maxPx) {
+            value = withContext(Dispatchers.IO) { decodeScaled(path, maxPx) }
+        }
+        val b = bmp
+        if (b == null) Box(Modifier.fillMaxWidth().height(160.dp).background(Color(0x11000000)))
+        else Image(
+            b.asImageBitmap(), null, contentScale = ContentScale.FillWidth,
+            modifier = mark(Modifier.fillMaxWidth().aspectRatio(b.width / b.height.toFloat().coerceAtLeast(1f))),
+        )
+    }
+}
+
+private fun decodeScaled(path: String, maxW: Int): Bitmap? = runCatching {
+    val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, o)
+    var sample = 1
+    while (o.outWidth / (sample * 2) >= maxW) sample *= 2
+    BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+}.getOrNull()
+
+// ───────────────────────── PDF ─────────────────────────
+
+/** PdfRenderer 는 한 번에 한 쪽만 열 수 있으므로 Mutex 로 차례를 지킨다 (ebookreader 의 PdfDoc) */
+private class PdfDoc(file: File) {
+    private val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+    private val renderer = PdfRenderer(pfd)
+    private val mutex = Mutex()
+    private var closed = false
+    val pageCount: Int = renderer.pageCount
+
+    suspend fun render(index: Int, width: Int): Bitmap? = mutex.withLock {
+        if (closed) return@withLock null
+        withContext(Dispatchers.IO) {
+            renderer.openPage(index).use { page ->
+                val h = (width * page.height / page.width.toFloat()).toInt().coerceAtLeast(1)
+                val bmp = Bitmap.createBitmap(width, h, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(android.graphics.Color.WHITE)
+                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bmp
+            }
+        }
+    }
+
+    suspend fun close() = mutex.withLock {
+        if (!closed) { closed = true; renderer.close(); pfd.close() }
+    }
+}
+
+@Composable
+private fun PdfPane(book: Ebook, sessionId: Long, pen: MarkPen, header: @Composable (@Composable RowScope.() -> Unit) -> Unit) {
+    val ctx = LocalContext.current
+    val dao = remember { AppDatabase.get(ctx).ebooks() }
+    val doc = remember(book.id) { runCatching { PdfDoc(File(book.path)) }.getOrNull() }
+    DisposableEffect(doc) { onDispose { if (doc != null) StudyApp.appScope.launch { runCatching { doc.close() } } } }
+    val pages = doc?.pageCount ?: 0
+    val marks = remember(book.id, sessionId) { EbookMarks(book.id, sessionId, dao) }
+    LaunchedEffect(book.id) { marks.load { u, _ -> u } }
+    val listState = rememberLazyListState(book.lastPosition.coerceIn(0, (pages - 1).coerceAtLeast(0)), book.lastOffset)
+    SavePosition(book.id, listState)
+    var menuAt by remember { mutableStateOf<Int?>(null) }
+
+    header {
+        if (pages > 0) Text(
+            "${listState.firstVisibleItemIndex + 1} / $pages", style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
+    }
+    if (doc == null) {
+        Text("PDF 를 열 수 없습니다", color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp))
+        return
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xFFE6E6E6))) {
+        val pad = 8.dp
+        val widthPx = with(LocalDensity.current) { (maxWidth - pad * 2).toPx() }.roundToInt().coerceIn(200, 2000)
+        LazyColumn(
+            state = listState, contentPadding = PaddingValues(pad), verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            items(pages) { i ->
+                val bmp by produceState<Bitmap?>(null, i, widthPx) { value = runCatching { doc.render(i, widthPx) }.getOrNull() }
+                val strokes = marks.strokes[i].orEmpty()
+                Box {
+                    val b = bmp
+                    if (b == null) Box(Modifier.fillMaxWidth().aspectRatio(1f / 1.414f).background(Color.White))
+                    else Image(
+                        b.asImageBitmap(), "${i + 1}쪽", contentScale = ContentScale.FillWidth,
+                        modifier = Modifier.fillMaxWidth().aspectRatio(b.width / b.height.toFloat())
+                            .markable(strokes, pen, { marks.set(i, "", it) }, onLongPress = { menuAt = i }),
+                    )
+                    Text(
+                        "${i + 1}", fontSize = 11.sp, color = Color.Gray,
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+                    )
+                    DropdownMenu(expanded = menuAt == i, onDismissRequest = { menuAt = null }) {
+                        DropdownMenuItem(
+                            text = { Text(if (strokes.isEmpty()) "이 쪽에 표기가 없습니다" else "이 쪽 표기 지우기") },
+                            enabled = strokes.isNotEmpty(),
+                            onClick = { menuAt = null; marks.set(i, "", emptyList()) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

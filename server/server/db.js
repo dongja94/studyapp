@@ -1,0 +1,81 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+
+export const DATA = process.env.DATA_DIR || path.join(import.meta.dirname, '..', 'data');
+for (const d of ['notes', 'tmp']) fs.mkdirSync(path.join(DATA, d), { recursive: true });
+
+export const db = new DatabaseSync(path.join(DATA, 'studynote.sqlite'));
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  PRAGMA busy_timeout = 5000;
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    pw TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS tokens (
+    id INTEGER PRIMARY KEY,
+    hash TEXT NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,            -- session(웹·앱 로그인) | api(Claude Code 등) | oauth(커넥터)
+    name TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    last_used INTEGER,
+    expires_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS tokens_user ON tokens(user_id);
+
+  -- 앱이 올린 수업 노트 한 개 (앱의 수업 하나 = client_id 하나)
+  CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL,           -- 기기 설치 번호 + 수업 번호
+    subject TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    date TEXT NOT NULL DEFAULT '',     -- YYYY-MM-DD
+    parts TEXT NOT NULL DEFAULT '[]',  -- JSON: [{t:'text',text}|{t:'image',file,mime}]
+    image_count INTEGER NOT NULL DEFAULT 0,
+    hash TEXT NOT NULL DEFAULT '',     -- 올린 내용의 sha256 (같은 내용을 다시 올리면 정리 상태를 그대로 둔다)
+    status TEXT NOT NULL DEFAULT 'pending',   -- pending(정리 대기) | done
+    request TEXT,                      -- 추가 요청 JSON (예: 문제 더 만들기)
+    summary TEXT,                      -- 정리 결과 JSON (앱의 AI 정리와 같은 형식)
+    version INTEGER NOT NULL DEFAULT 0,       -- 정리가 바뀔 때마다 1씩 (앱이 새 결과를 알아보는 데 씀)
+    summarized_by TEXT NOT NULL DEFAULT '',
+    summarized_at INTEGER,
+    uploaded_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (user_id, client_id)
+  );
+  CREATE INDEX IF NOT EXISTS notes_user_status ON notes(user_id, status);
+`);
+
+export const now = () => Date.now();
+
+export function hashPassword(pw) {
+  const salt = crypto.randomBytes(16);
+  const key = crypto.scryptSync(pw, salt, 64, { N: 16384, r: 8, p: 1 });
+  return `scrypt$${salt.toString('base64')}$${key.toString('base64')}`;
+}
+
+export function verifyPassword(pw, stored) {
+  const [alg, salt, key] = String(stored).split('$');
+  if (alg !== 'scrypt' || !salt || !key) return false;
+  const want = Buffer.from(key, 'base64');
+  const got = crypto.scryptSync(pw, Buffer.from(salt, 'base64'), want.length, { N: 16384, r: 8, p: 1 });
+  return crypto.timingSafeEqual(want, got);
+}
+
+export const newToken = (prefix) => `${prefix}_${crypto.randomBytes(32).toString('base64url')}`;
+export const hashToken = (t) => crypto.createHash('sha256').update(t).digest('hex');
+
+export const USERNAME_RE = /^[A-Za-z0-9._-]{2,32}$/;
+export const MIN_PASSWORD = 8;
+export const MAX_NAME = 40;
+
+export const noteDir = (id) => path.join(DATA, 'notes', String(id));

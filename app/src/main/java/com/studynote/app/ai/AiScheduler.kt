@@ -55,10 +55,15 @@ object AiPolicy {
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
+    /** 정리 방식에 필요한 설정이 되어 있는지 (API 키 또는 서버 로그인) */
+    fun configured(settings: AppSettings) = if (settings.connectorMode) settings.serverLoggedIn else settings.apiKey.isNotBlank()
+
     /** AI 처리를 지금 할 수 없는 이유. null 이면 가능 */
     suspend fun blockReason(ctx: Context, checkNetwork: Boolean = true): String? {
         val settings = AppSettings(ctx)
-        if (settings.apiKey.isBlank()) return "설정에서 Claude API 키를 입력하세요"
+        if (!configured(settings)) {
+            return if (settings.connectorMode) "설정에서 스터디노트 서버에 로그인하세요 (Claude 커넥터 방식)" else "설정에서 Claude API 키를 입력하세요"
+        }
         if (RecordingController.isRecording) return "녹음 중에는 AI 처리를 하지 않습니다"
         if (ActiveClass.openNoteSessionId != null) return "필기 중에는 AI 처리를 하지 않습니다"
         if (settings.blockAiDuringClass) {

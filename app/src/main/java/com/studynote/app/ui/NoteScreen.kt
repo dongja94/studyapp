@@ -53,6 +53,7 @@ import androidx.compose.material.icons.automirrored.filled.NavigateNext
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AutoFixNormal
+import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Create
@@ -68,6 +69,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconToggleButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -113,6 +115,7 @@ import com.studynote.app.note.Stroke
 import com.studynote.app.note.Tool
 import com.studynote.app.settings.AppSettings
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.LocalDate
@@ -151,6 +154,15 @@ fun NoteScreen(
     val photos by remember { repo.db.media().observePhotos(sessionId) }.collectAsState(emptyList())
     var elapsed by remember { mutableLongStateOf(0L) }
     var level by remember { mutableFloatStateOf(0f) }
+    // 교재 ebook (과목에 등록한 EPUB/PDF 를 필기 옆에 펼쳐 봄)
+    val panePrefs = remember { ctx.getSharedPreferences("ebook_pane", android.content.Context.MODE_PRIVATE) }
+    var bookOn by remember { mutableStateOf(panePrefs.getBoolean("open", false)) }
+    var paneRatio by remember { mutableFloatStateOf(panePrefs.getFloat("ratio", 0.5f)) }
+    var shelfOpen by remember { mutableStateOf(false) }
+    val subjectBooks by remember(session?.subject) {
+        session?.subject?.let { repo.db.ebooks().observeForSubject(it) } ?: flowOf(emptyList())
+    }.collectAsState(emptyList())
+    fun setBookOn(on: Boolean) { bookOn = on; panePrefs.edit().putBoolean("open", on).apply() }
     val player = remember { SessionAudioPlayer() }
     var playing by remember { mutableStateOf(false) }
     player.onStateChanged = { playing = it }
@@ -330,6 +342,13 @@ fun NoteScreen(
                 Icon(Icons.Default.NoteAdd, null); Spacer(Modifier.width(4.dp)); Text("다음 장")
             }
             Spacer(Modifier.width(8.dp))
+            FilterChip(
+                selected = bookOn && subjectBooks.isNotEmpty(),
+                onClick = { if (subjectBooks.isEmpty()) shelfOpen = true else setBookOn(!bookOn) },
+                leadingIcon = { Icon(Icons.Default.AutoStories, null) },
+                label = { Text(if (subjectBooks.isEmpty()) "교재 등록" else "교재") },
+            )
+            Spacer(Modifier.width(8.dp))
             FilledTonalButton(onClick = { saveNow(); openCamera(currentPage()?.id) }) {
                 Icon(Icons.Default.CameraAlt, null); Spacer(Modifier.width(4.dp)); Text("칠판 ${photos.size}")
             }
@@ -425,6 +444,8 @@ fun NoteScreen(
         val pageId = currentPage()?.id
         val pagePhotos = photos.filter { it.pageId == pageId || (it.pageId == null && index == 0) }
         val showStrip = photos.isNotEmpty()
+        val showBook = bookOn && subjectBooks.isNotEmpty()
+        val subject = session?.subject.orEmpty()
         Layout(
             content = {
                 AndroidView(factory = { pageView })
@@ -433,19 +454,46 @@ fun NoteScreen(
                     onOpen = { viewing = it },
                     onCapture = { saveNow(); openCamera(currentPage()?.id) },
                 )
+                if (showBook) EbookPane(
+                    subject = subject, sessionId = sessionId,
+                    pen = NotePen(tool, inkView.penColor, width, settings.penOnly),
+                    onQuote = { quote ->
+                        // 교재 문단(또는 해석)을 이 페이지의 키보드 텍스트 끝에 붙인다. 넘치면 PageTextView 가 되돌리고 알려 준다
+                        val et = pageView.text
+                        val cur = et.text.toString()
+                        et.append((if (cur.isEmpty() || cur.endsWith("\n")) "" else "\n") + quote.trim() + "\n")
+                    },
+                    onManage = { shelfOpen = true },
+                    onCycleWidth = {
+                        paneRatio = when { paneRatio < 0.45f -> 0.5f; paneRatio < 0.55f -> 0.6f; else -> 0.4f }
+                        panePrefs.edit().putFloat("ratio", paneRatio).apply()
+                    },
+                    onClose = { setBookOn(false) },
+                )
             },
             modifier = Modifier.fillMaxWidth().weight(1f),
         ) { ms, c ->
+            // 가로: [교재 | 필기 | 칠판], 세로: 교재 위 / 필기 / 칠판 아래
             val stripSize = if (!showStrip) 0 else if (landscape) 240.dp.roundToPx() else 168.dp.roundToPx()
-            val pw = if (landscape) c.maxWidth - stripSize else c.maxWidth
-            val ph = if (landscape) c.maxHeight else c.maxHeight - stripSize
-            val page = ms[0].measure(Constraints.fixed(pw, ph))
-            val strip = ms.getOrNull(1)?.measure(
+            val paneSize = if (!showBook) 0 else ((if (landscape) c.maxWidth else c.maxHeight) * paneRatio).toInt()
+            val pw = if (landscape) c.maxWidth - stripSize - paneSize else c.maxWidth
+            val ph = if (landscape) c.maxHeight else c.maxHeight - stripSize - paneSize
+            val page = ms[0].measure(Constraints.fixed(pw.coerceAtLeast(1), ph.coerceAtLeast(1)))
+            val strip = if (showStrip) ms[1].measure(
                 if (landscape) Constraints.fixed(stripSize, c.maxHeight) else Constraints.fixed(c.maxWidth, stripSize)
-            )
+            ) else null
+            val pane = if (showBook) ms[if (showStrip) 2 else 1].measure(
+                if (landscape) Constraints.fixed(paneSize, c.maxHeight) else Constraints.fixed(c.maxWidth, paneSize)
+            ) else null
             layout(c.maxWidth, c.maxHeight) {
-                page.place(0, 0)
-                strip?.place(if (landscape) pw else 0, if (landscape) 0 else ph)
+                pane?.place(0, 0)
+                if (landscape) {
+                    page.place(paneSize, 0)
+                    strip?.place(paneSize + pw, 0)
+                } else {
+                    page.place(0, paneSize)
+                    strip?.place(0, paneSize + ph)
+                }
             }
         }
     }
@@ -462,6 +510,14 @@ fun NoteScreen(
                 }) { Text("삭제", color = MaterialTheme.colorScheme.error) }
             },
             text = { bmp?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxWidth(), contentScale = ContentScale.Fit) } },
+        )
+    }
+
+    if (shelfOpen && session != null) {
+        EbookShelfDialog(
+            subject = session!!.subject,
+            onDismiss = { shelfOpen = false },
+            onAdded = { setBookOn(true) },
         )
     }
 

@@ -1,6 +1,7 @@
 package com.studynote.app.ui
 
 import android.widget.Toast
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,6 +14,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -29,13 +35,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.studynote.app.ai.ServerSyncWorker
+import com.studynote.app.ai.StudyServer
 import com.studynote.app.ai.Transcriber
+import kotlinx.coroutines.launch
 import com.studynote.app.settings.AppSettings
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -43,6 +56,7 @@ import com.studynote.app.settings.AppSettings
 fun SettingsScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
     val settings = remember { AppSettings(ctx) }
+    var mode by remember { mutableStateOf(settings.aiMode) }
     var apiKey by remember { mutableStateOf(settings.apiKey) }
     var model by remember { mutableStateOf(settings.model) }
     var blockAi by remember { mutableStateOf(settings.blockAiDuringClass) }
@@ -66,17 +80,31 @@ fun SettingsScreen(onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text("AI (Claude)", style = MaterialTheme.typography.titleLarge)
-            OutlinedTextField(
-                apiKey, { apiKey = it }, label = { Text("Claude API 키 (sk-ant-…)") }, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
-            )
-            Text("console.anthropic.com 에서 발급한 API 키를 입력하세요. 키는 기기 Keystore로 암호화되어 저장됩니다.",
-                style = MaterialTheme.typography.bodySmall)
-            OutlinedTextField(model, { model = it }, label = { Text("모델") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            Button(onClick = {
-                settings.apiKey = apiKey; settings.model = model
-                Toast.makeText(ctx, "저장했습니다", Toast.LENGTH_SHORT).show()
-            }) { Text("저장") }
+            Text("수업 정리 방식을 고르세요.", style = MaterialTheme.typography.bodyMedium)
+            ModeRow(
+                "API 키", "기기에서 바로 Claude API 를 부릅니다. API 사용료가 듭니다.",
+                mode == AppSettings.MODE_API,
+            ) { mode = AppSettings.MODE_API; settings.aiMode = mode; ServerSyncWorker.schedulePeriodic(ctx) }
+            ModeRow(
+                "Claude 커넥터", "노트를 스터디노트 서버에 올리고, claude.ai 에서 커넥터로 정리하면 앱이 가져옵니다. API 키가 필요 없습니다.",
+                mode == AppSettings.MODE_CONNECTOR,
+            ) { mode = AppSettings.MODE_CONNECTOR; settings.aiMode = mode; ServerSyncWorker.schedulePeriodic(ctx) }
+
+            if (mode == AppSettings.MODE_API) {
+                OutlinedTextField(
+                    apiKey, { apiKey = it }, label = { Text("Claude API 키 (sk-ant-…)") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
+                )
+                Text("console.anthropic.com 에서 발급한 API 키를 입력하세요. 키는 기기 Keystore로 암호화되어 저장됩니다.",
+                    style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(model, { model = it }, label = { Text("모델") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Button(onClick = {
+                    settings.apiKey = apiKey; settings.model = model
+                    Toast.makeText(ctx, "저장했습니다", Toast.LENGTH_SHORT).show()
+                }) { Text("저장") }
+            } else {
+                ConnectorSettings(settings)
+            }
 
             HorizontalDivider()
             Text("수업 중 AI 사용 제한", style = MaterialTheme.typography.titleLarge)
@@ -101,6 +129,89 @@ fun SettingsScreen(onBack: () -> Unit) {
             Text("기본 촬영은 사진 1장입니다. '칠판 복원 (여러 장)' 모드의 연속 촬영 장수: ${burst.toInt()}장 (많을수록 가려진 글씨 복원이 잘 되지만 오래 걸립니다)")
             Slider(burst, { burst = it; settings.burstCount = it.toInt() }, valueRange = 2f..8f, steps = 5)
             ToggleRow("사람 제거 전 원본 사진도 보관", keepOrig) { keepOrig = it; settings.keepOriginalPhoto = it }
+        }
+    }
+}
+
+@Composable
+private fun ModeRow(title: String, desc: String, selected: Boolean, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick), verticalAlignment = Alignment.CenterVertically) {
+        RadioButton(selected, onClick)
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(desc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** 스터디노트 서버 로그인·가입 + Claude 에 커넥터 등록 안내 */
+@Composable
+private fun ConnectorSettings(settings: AppSettings) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    var server by remember { mutableStateOf(settings.serverUrl) }
+    var user by remember { mutableStateOf(settings.serverUser) }
+    var password by remember { mutableStateOf("") }
+    var loggedIn by remember { mutableStateOf(settings.serverLoggedIn) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val mcpUrl = "${server.trim().trimEnd('/')}/mcp"
+
+    fun auth(signup: Boolean) {
+        busy = true; error = null
+        settings.serverUrl = server
+        scope.launch {
+            try {
+                StudyServer(settings).login(user.trim(), password, signup)
+                password = ""; loggedIn = true
+                ServerSyncWorker.schedulePeriodic(ctx)
+                ServerSyncWorker.syncNow(ctx)
+                Toast.makeText(ctx, if (signup) "가입하고 로그인했습니다" else "로그인했습니다", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                error = e.message ?: "연결하지 못했습니다"
+            } finally { busy = false }
+        }
+    }
+
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("스터디노트 서버", style = MaterialTheme.typography.titleMedium)
+            if (loggedIn) {
+                Text("${settings.serverUser} 계정으로 로그인됨 · ${settings.serverUrl}")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { ServerSyncWorker.syncNow(ctx); Toast.makeText(ctx, "서버의 정리를 확인합니다", Toast.LENGTH_SHORT).show() }) { Text("지금 정리 가져오기") }
+                    TextButton(onClick = {
+                        scope.launch { StudyServer(settings).logout(); loggedIn = false; ServerSyncWorker.schedulePeriodic(ctx) }
+                    }) { Text("로그아웃") }
+                }
+            } else {
+                OutlinedTextField(server, { server = it }, label = { Text("서버 주소") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(user, { user = it }, label = { Text("아이디") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    password, { password = it }, label = { Text("비밀번호 (8자 이상)") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(enabled = !busy && user.isNotBlank() && password.isNotEmpty(), onClick = { auth(false) }) { Text("로그인") }
+                    OutlinedButton(enabled = !busy && user.isNotBlank() && password.length >= 8, onClick = { auth(true) }) { Text("가입하기") }
+                }
+            }
+            HorizontalDivider()
+            Text("Claude 에 커넥터 등록 (처음 한 번)", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "1. claude.ai → 설정 → 커넥터 → 커스텀 커넥터 추가\n" +
+                    "2. 이름 \"스터디노트\", 주소에 아래 URL 을 넣고 추가 → 연결 → 스터디노트 아이디로 로그인·허용\n" +
+                    "3. 수업을 마치면 노트가 Wi-Fi 에서 서버로 올라갑니다. Claude 에서 \"스터디노트에서 대기 중인 노트 정리해 줘\" 라고 하면\n" +
+                    "   Claude 가 정리를 저장하고, 앱이 자동으로 가져와 AI 정리 화면에 보여 줍니다.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(mcpUrl, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                TextButton(onClick = { clipboard.setText(AnnotatedString(mcpUrl)); Toast.makeText(ctx, "복사했습니다", Toast.LENGTH_SHORT).show() }) { Text("복사") }
+            }
+            Text("서버 웹(${server.trim().trimEnd('/')})에서 올린 노트와 정리, 연결된 Claude 를 볼 수 있습니다.", style = MaterialTheme.typography.bodySmall)
         }
     }
 }

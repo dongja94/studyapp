@@ -132,7 +132,8 @@ class ClaudeService(apiKey: String, private val model: String) {
 
         val SYSTEM_PROMPT = """
             당신은 학생의 수업 노트를 정리해 주는 학습 도우미입니다.
-            입력으로 (1) 학생이 태블릿에 손으로 쓴 필기 페이지 이미지(키보드로 입력한 텍스트 위에 펜으로 첨삭한 페이지도 있음), (2) 칠판 사진, (3) 수업 녹음의 음성 전사본(타임스탬프 포함)이 주어집니다.
+            입력으로 (1) 학생이 태블릿에 손으로 쓴 필기 페이지 이미지(키보드로 입력한 텍스트 위에 펜으로 첨삭한 페이지도 있음), (2) 칠판 사진, (3) 학생이 교재(ebook) 위에 펜으로 밑줄·형광펜·메모를 한 부분(원문 텍스트와 표기 모습 이미지), (4) 수업 녹음의 음성 전사본(타임스탬프 포함)이 주어집니다.
+            교재 표기는 학생이 중요하다고 여긴 부분이니, 녹음·필기에서 같은 내용을 다룬 곳과 연결하고 정리에서 강조하세요.
             각 필기 페이지와 사진에는 그것이 작성/촬영된 녹음 시간대가 표시되어 있으니, 같은 시간대의 설명과 필기를 서로 연결해서 이해하세요.
             음성 전사본에는 인식 오류가 있을 수 있으니 필기·칠판 내용과 문맥으로 바로잡으세요.
             필기를 읽을 수 없거나 내용이 불확실하면 지어내지 말고 '(판독 불가)' 또는 '확인 필요'라고 표시하세요.
@@ -148,6 +149,7 @@ class ClaudeService(apiKey: String, private val model: String) {
             - terms: 중요 용어와 정의
             - pageNotes: 각 필기 페이지를 텍스트로 깔끔하게 옮기고 빠진 설명을 녹음 내용으로 보충
             - boardNotes: 각 칠판 사진의 내용을 텍스트로 옮김
+            - bookNotes: 교재에 표기한 부분마다 (book: 교재 제목, quote: 표기한 원문 구절(밑줄·형광펜이 닿은 부분을 짧게 그대로), note: 그 부분이 무슨 뜻이고 수업에서 어떻게 다뤄졌는지, 펜 메모가 있으면 그 내용 포함. 외국어 원서면 한국어 해석 포함). 교재 표기가 없으면 빈 배열
             - flashcards: 복습용 암기 카드 8~15장 (앞면 질문, 뒷면 답)
             - quiz: 객관식(보기 4개, answerIndex 는 0부터)과 단답형을 섞어 6~10문제, 각 문제 해설 포함. 단답형은 choices 를 빈 배열, answerIndex 를 -1 로
             - reviewTips: 복습 순서와 방법 제안 (오늘/3일 후/1주 후)
@@ -185,6 +187,7 @@ object Schemas {
         "terms" to arr(obj("term" to str, "definition" to str)),
         "pageNotes" to arr(obj("page" to int, "text" to str)),
         "boardNotes" to arr(obj("photo" to int, "text" to str)),
+        "bookNotes" to arr(obj("book" to str, "quote" to str, "note" to str)),
         "flashcards" to arr(obj("front" to str, "back" to str)),
         "quiz" to arr(quizItem),
         "reviewTips" to str,

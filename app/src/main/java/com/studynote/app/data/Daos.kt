@@ -161,3 +161,50 @@ interface StudyDao {
     @Query("SELECT * FROM quiz_questions WHERE sessionId = :sessionId ORDER BY id")
     suspend fun questions(sessionId: Long): List<QuizQuestion>
 }
+
+@Dao
+interface EbookDao {
+    @Query("SELECT * FROM ebooks WHERE subject = :subject ORDER BY addedAt")
+    fun observeForSubject(subject: String): Flow<List<Ebook>>
+
+    @Query("SELECT * FROM ebooks WHERE id = :id")
+    suspend fun get(id: Long): Ebook?
+
+    @Insert
+    suspend fun insert(e: Ebook): Long
+
+    @Update
+    suspend fun update(e: Ebook)
+
+    @Delete
+    suspend fun delete(e: Ebook)
+
+    @Query("UPDATE ebooks SET lastPosition = :position, lastOffset = :offset WHERE id = :id")
+    suspend fun savePosition(id: Long, position: Int, offset: Int)
+
+    @Query("UPDATE ebooks SET subject = :to WHERE subject = :from")
+    suspend fun renameSubject(from: String, to: String)
+
+    @Query("SELECT * FROM ebook_marks WHERE ebookId = :ebookId")
+    suspend fun marks(ebookId: Long): List<EbookMark>
+
+    @Upsert
+    suspend fun putMark(m: EbookMark)
+
+    @Query("DELETE FROM ebook_marks WHERE ebookId = :ebookId AND unit = :unit")
+    suspend fun deleteMark(ebookId: Long, unit: Int)
+
+    /** 이 수업에서 표기한 블록/쪽 기록 (이미 있으면 시각만 갱신) */
+    @Upsert
+    suspend fun markedIn(m: EbookMarkSession)
+
+    /** 블록 번호가 바뀌어 표기를 옮길 때 수업 기록도 함께 옮긴다 */
+    @Query("UPDATE OR REPLACE ebook_mark_sessions SET unit = :to WHERE ebookId = :ebookId AND unit = :from")
+    suspend fun moveMarkedIn(ebookId: Long, from: Int, to: Int)
+
+    @Query("SELECT * FROM ebook_mark_sessions WHERE sessionId = :sessionId ORDER BY ebookId, unit")
+    suspend fun markedInSession(sessionId: Long): List<EbookMarkSession>
+
+    @Query("DELETE FROM ebook_mark_sessions WHERE sessionId = :sessionId")
+    suspend fun forgetSession(sessionId: Long)
+}

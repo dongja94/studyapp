@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -31,6 +32,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
@@ -65,6 +67,8 @@ private val PALETTE = listOf(
 fun TimetableScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
     val dao = remember { AppDatabase.get(ctx).timetable() }
+    val ebookDao = remember { AppDatabase.get(ctx).ebooks() }
+    var shelfFor by remember { mutableStateOf<String?>(null) }
     val slots by dao.observeAll().collectAsState(emptyList())
     val scope = rememberCoroutineScope()
     var editing by remember { mutableStateOf<TimetableSlot?>(null) }
@@ -144,10 +148,22 @@ fun TimetableScreen(onBack: () -> Unit) {
             slot = slot,
             nextFree = { day -> nextFreeStart(slots, day) },
             onDismiss = { editing = null },
-            onSave = { s -> scope.launch { dao.upsert(s) }; if (slot.id == 0L) lastDay = s.dayOfWeek; editing = null },
+            onSave = { s ->
+                scope.launch {
+                    dao.upsert(s)
+                    // 과목 이름을 고치면(다른 칸이 옛 이름을 쓰지 않을 때) 등록한 교재도 새 이름으로 옮긴다
+                    if (slot.id != 0L && slot.subject.isNotBlank() && slot.subject != s.subject &&
+                        slots.none { it.id != slot.id && it.subject == slot.subject }
+                    ) ebookDao.renameSubject(slot.subject, s.subject)
+                }
+                if (slot.id == 0L) lastDay = s.dayOfWeek
+                editing = null
+            },
+            onBooks = { subject -> shelfFor = subject },
             onDelete = if (slot.id != 0L) ({ scope.launch { dao.delete(slot) }; editing = null }) else null,
         )
     }
+    shelfFor?.let { subject -> EbookShelfDialog(subject = subject, onDismiss = { shelfFor = null }) }
 }
 
 /** 수업 1교시 길이 (시작 시간을 바꾸면 종료 시간 = 시작 + 50분) */
@@ -177,7 +193,14 @@ private fun parseTime(t: String): Int? {
 }
 
 @Composable
-private fun SlotDialog(slot: TimetableSlot, nextFree: (Int) -> Int, onDismiss: () -> Unit, onSave: (TimetableSlot) -> Unit, onDelete: (() -> Unit)?) {
+private fun SlotDialog(
+    slot: TimetableSlot,
+    nextFree: (Int) -> Int,
+    onDismiss: () -> Unit,
+    onSave: (TimetableSlot) -> Unit,
+    onBooks: (String) -> Unit,
+    onDelete: (() -> Unit)?,
+) {
     var subject by remember { mutableStateOf(slot.subject) }
     var room by remember { mutableStateOf(slot.room) }
     var day by remember { mutableStateOf(slot.dayOfWeek) }
@@ -215,6 +238,10 @@ private fun SlotDialog(slot: TimetableSlot, nextFree: (Int) -> Int, onDismiss: (
                         modifier = Modifier.weight(1f), isError = e == null || (s != null && e <= s))
                 }
                 OutlinedTextField(room, { room = it }, label = { Text("강의실 (선택)") }, singleLine = true)
+                // 교재는 과목 이름으로 묶인다 (같은 과목의 모든 시간·노트에서 함께 봄)
+                OutlinedButton(enabled = subject.isNotBlank(), onClick = { onBooks(subject.trim()) }) {
+                    Icon(Icons.Default.AutoStories, null); Spacer(Modifier.width(6.dp)); Text("교재 ebook 등록·관리")
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     PALETTE.forEach { c ->
                         Box(
