@@ -55,6 +55,12 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS notes_user_status ON notes(user_id, status);
 `);
 
+// Begent SSO: SSO 사용자 ID(sub) ↔ 로컬 사용자. SSO 로 만든 사용자의 pw 는 '!sso' (로컬 로그인 불가)
+if (!db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'sso_sub')) {
+  db.exec('ALTER TABLE users ADD COLUMN sso_sub TEXT');
+}
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_sso_sub ON users(sso_sub) WHERE sso_sub IS NOT NULL');
+
 export const now = () => Date.now();
 
 export function hashPassword(pw) {

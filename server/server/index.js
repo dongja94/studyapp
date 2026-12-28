@@ -1,5 +1,6 @@
 // 스터디노트 서버: 계정 관리 + 앱이 올린 수업 노트 보관 + Claude 커넥터(MCP)로 정리 받기
-//  - 앱: /api/login 으로 로그인 → PUT /api/notes/:clientId 로 노트를 올림 → GET /api/notes 로 정리 상태 확인 → 정리 가져감
+//  - 로그인: Begent 계정(SSO, sso.begentgroup.com). 웹은 /auth/sso/start, 앱은 /api/auth/sso/exchange
+//  - 앱: 로그인 토큰 → PUT /api/notes/:clientId 로 노트를 올림 → GET /api/notes 로 정리 상태 확인 → 정리 가져감
 //  - Claude: 커스텀 커넥터(https://<호스트>/mcp, OAuth)로 노트를 읽고 save_summary 로 정리를 저장
 import http from 'node:http';
 import fs from 'node:fs';
@@ -9,10 +10,12 @@ import crypto from 'node:crypto';
 import { db, DATA, now, hashPassword, verifyPassword, newToken, hashToken, noteDir, USERNAME_RE, MIN_PASSWORD, MAX_NAME } from './db.js';
 import { oauthRoutes } from './oauth.js';
 import { mcpRoutes } from './mcp.js';
+import * as sso from './sso.js';
 
 const PORT = Number(process.env.PORT) || 3000;
-// SIGNUP=off 이면 회원가입을 막는다 (관리자만 계정을 만든다)
-const SIGNUP = !/^(off|0|false|no)$/i.test(process.env.SIGNUP || 'on');
+const PUBLIC_URL = (process.env.PUBLIC_URL || 'https://studynote.begentgroup.com').replace(/\/$/, '');
+const SSO_REDIRECT = `${PUBLIC_URL}/auth/sso/callback`;           // SSO 에 등록한 값과 같아야 한다
+const APP_REDIRECTS = ['com.studynote.app:/oauth/callback'];       // Android 앱 (Custom Tabs)
 const MAX_NOTE = (Number(process.env.MAX_NOTE_MB) || 300) * 1024 * 1024;
 const SESSION_MS = 180 * 24 * 3600 * 1000;
 const PUBLIC = path.join(import.meta.dirname, '..', 'public');
@@ -39,6 +42,9 @@ const q = {
       (SELECT MAX(COALESCE(t.last_used, t.created_at)) FROM tokens t WHERE t.user_id = u.id) AS last_seen
     FROM users u ORDER BY u.created_at DESC, u.id DESC`),
   userCount: db.prepare('SELECT COUNT(*) AS n FROM users'),
+  userBySub: db.prepare('SELECT * FROM users WHERE sso_sub = ?'),
+  insertSsoUser: db.prepare("INSERT INTO users (username, pw, is_admin, created_at, name, sso_sub) VALUES (?, '!sso', ?, ?, ?, ?)"),
+  deleteTokensOf: db.prepare('DELETE FROM tokens WHERE user_id = ?'),
   adminCount: db.prepare('SELECT COUNT(*) AS n FROM users WHERE is_admin = 1'),
   insertUser: db.prepare('INSERT INTO users (username, pw, is_admin, created_at, name) VALUES (?, ?, ?, ?, ?)'),
   setName: db.prepare('UPDATE users SET name = ? WHERE id = ?'),
@@ -75,6 +81,7 @@ const q = {
 };
 
 const userOut = (u) => ({ id: u.id, username: u.username, name: u.name || '', isAdmin: !!u.is_admin });
+const userCookieName = 'sn_session';
 
 const noteOut = (n, withSummary = false) => ({
   id: n.id,
@@ -216,58 +223,124 @@ function checkLogin(req, username, password) {
   return u;
 }
 
-function startSession(req, res, u, status, body) {
+function issueSession(req, u, body = {}) {
   const token = newToken('sns');
   const client = clean(body.client, 20) || 'web';
   const device = clean(body.device || req.headers['user-agent'] || '', 80);
   q.insertToken.run(hashToken(token), u.id, 'session', `${client} ${device}`.trim(), now(), now() + SESSION_MS);
+  return token;
+}
+
+function startSession(req, res, u, status, body) {
+  const token = issueSession(req, u, body);
   json(res, status, { token, user: userOut(u) }, { 'set-cookie': sessionCookie(req, token, SESSION_MS / 1000) });
 }
 
+// ---------- Begent SSO ----------
+// SSO 사용자(sub) → 로컬 사용자. 처음이면 만든다. (SSO 전환 때 로컬 회원이 0명이라 기존 계정 연결 화면은 두지 않음)
+// 관리자: 관리자가 한 명도 없을 때 처음 들어온 사람. 그 뒤로는 기존 관리자가 지정한다
+function ssoUser(claims) {
+  const u = q.userBySub.get(claims.sub);
+  const name = clean(claims.name || '', MAX_NAME);
+  if (u) {
+    if (name && name !== u.name) q.setName.run(name, u.id);
+    return q.userById.get(u.id);
+  }
+  const base = (String(claims.preferred_username || '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 28)) || `user${claims.sub.slice(0, 6)}`;
+  let username = base;
+  for (let i = 2; q.userByName.get(username); i++) username = `${base}_${i}`;
+  const admin = q.adminCount.get().n === 0 ? 1 : 0;
+  const id = Number(q.insertSsoUser.run(username, admin, now(), name, claims.sub).lastInsertRowid);
+  return q.userById.get(id);
+}
+
+const txCookie = (req, value, maxAge) =>
+  `sso_tx=${value}; Path=/auth/sso; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${isHttps(req) ? '; Secure' : ''}`;
+
+function ssoStart(req, res, url) {
+  const { url: to, txCookie: tx } = sso.startLogin({ redirectUri: SSO_REDIRECT, returnTo: url.searchParams.get('return') || '/' });
+  res.writeHead(302, { location: to, 'set-cookie': txCookie(req, tx, 600), 'cache-control': 'no-store' });
+  res.end();
+}
+
+function htmlPage(res, status, title, body) {
+  res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(`<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} · 스터디노트</title><link rel="stylesheet" href="/style.css"></head>
+<body class="oauth-page"><main class="oauth-box"><div class="oauth-brand"><img src="/icon.svg" alt=""><span>스터디노트</span></div>${body}</main></body></html>`);
+}
+const escHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+async function ssoCallback(req, res, url) {
+  try {
+    const { claims, returnTo } = await sso.finishLogin({
+      query: Object.fromEntries(url.searchParams), txCookie: parseCookies(req.headers.cookie).sso_tx, redirectUri: SSO_REDIRECT,
+    });
+    const u = ssoUser(claims);
+    const token = issueSession(req, u, { client: 'web' });
+    res.writeHead(302, {
+      location: returnTo,
+      'set-cookie': [sessionCookie(req, token, SESSION_MS / 1000), txCookie(req, '', 0)],
+      'cache-control': 'no-store',
+    });
+    res.end();
+  } catch (e) {
+    htmlPage(res, 400, '로그인 실패', `<h1>로그인하지 못했습니다</h1><p class="error">${escHtml(e.message)}</p><p><a class="btn primary" href="/auth/sso/start">다시 시도</a></p>`);
+  }
+}
+
+// 모바일 앱: 앱이 Custom Tab 으로 받은 code 를 서버가 client_secret 으로 교환하고 앱 세션 토큰을 준다
+async function ssoExchange(req, res) {
+  const body = await readJson(req);
+  const redirectUri = String(body.redirect_uri || '');
+  if (!APP_REDIRECTS.includes(redirectUri)) fail(400, 'redirect_uri 가 올바르지 않습니다');
+  if (!body.code || !body.code_verifier) fail(400, 'code 와 code_verifier 가 필요합니다');
+  let claims;
+  try {
+    const tokens = await sso.exchangeCode({ code: String(body.code), redirectUri, codeVerifier: String(body.code_verifier) });
+    claims = await sso.verifyIdToken(tokens.id_token);
+  } catch (e) {
+    fail(401, e.message);
+  }
+  const u = ssoUser(claims);
+  json(res, 200, { token: issueSession(req, u, { client: clean(body.client, 20) || 'android', device: body.device }), user: userOut(u) });
+}
+
+// SSO 웹훅: 탈퇴·정보 수정·통합 로그아웃
+async function ssoWebhook(req, res) {
+  const raw = (await readRaw(req, 256 * 1024)).toString('utf8');
+  let ev;
+  try { ev = sso.verifyWebhook(raw, req.headers['x-sso-signature']); } catch { res.writeHead(401); return res.end(); }
+  const u = ev?.data?.sub ? q.userBySub.get(ev.data.sub) : null;
+  if (u) {
+    if (ev.type === 'user.deleted') {
+      // Begent 계정을 지우면 이 앱의 계정·노트·Claude 연결도 모두 지운다
+      const ids = q.noteIdsOf.all(u.id).map((r) => r.id);
+      q.deleteUser.run(u.id);
+      for (const id of ids) await removeNoteFiles(id);
+    } else if (ev.type === 'user.updated') {
+      if (typeof ev.data.name === 'string') q.setName.run(clean(ev.data.name, MAX_NAME), u.id);
+    } else if (ev.type === 'user.logout') {
+      q.deleteSessions.run(u.id);   // 웹·앱 로그인만 끊는다. Claude 연결(커넥터)은 그대로
+    }
+  }
+  res.writeHead(200);
+  res.end();
+}
+
 // ---------- 계정 ----------
+// 아이디·비밀번호 로그인은 막았다 (Begent 계정으로 로그인). SSO 전에 만든 관리자 계정의 비상용으로만 남긴다
 async function login(req, res) {
   const body = await readJson(req);
   const u = checkLogin(req, clean(body.username, 64), typeof body.password === 'string' ? body.password : '');
+  if (!u.is_admin) fail(403, 'Begent 계정으로 로그인하세요');
   startSession(req, res, u, 200, body);
 }
 
+// 앱 세션을 지우고, 웹은 redirect 로 SSO 로그아웃까지 한다 (앱은 무시)
 async function logout(req, res) {
   const auth = getAuth(req);
   if (auth) q.deleteToken.run(auth.tokenId);
-  json(res, 200, { ok: true }, { 'set-cookie': sessionCookie(req, '', 0) });
-}
-
-// 회원가입: IP 당 1시간에 5개까지. 첫 가입자는 관리자가 된다
-const signups = new Map();
-async function signup(req, res) {
-  const first = q.userCount.get().n === 0;
-  if (!SIGNUP && !first) fail(403, '회원가입이 닫혀 있습니다. 관리자에게 계정을 요청하세요');
-  const ip = clientIp(req);
-  const s = signups.get(ip);
-  if (s && s.count >= 5 && s.until > Date.now()) fail(429, '가입 요청이 너무 많습니다. 잠시 뒤에 다시 시도하세요');
-  const body = await readJson(req);
-  const username = clean(body.username, 64);
-  const password = typeof body.password === 'string' ? body.password : '';
-  if (!USERNAME_RE.test(username)) fail(400, '아이디는 영문·숫자·. _ - 로 2~32자입니다');
-  if (password.length < MIN_PASSWORD) fail(400, `비밀번호는 ${MIN_PASSWORD}자 이상이어야 합니다`);
-  if (password.length > 200) fail(400, '비밀번호가 너무 깁니다');
-  if (q.userByName.get(username)) fail(409, '이미 쓰고 있는 아이디입니다');
-  const id = Number(q.insertUser.run(username, hashPassword(password), first ? 1 : 0, now(), clean(body.name, MAX_NAME)).lastInsertRowid);
-  const cur = s && s.until > Date.now() ? s : { count: 0, until: Date.now() + 3600 * 1000 };
-  signups.set(ip, { count: cur.count + 1, until: cur.until });
-  startSession(req, res, q.userById.get(id), 201, body);
-}
-
-async function changePassword(req, res) {
-  const auth = requireAuth(req);
-  const body = await readJson(req);
-  const u = q.userById.get(auth.user.id);
-  if (!verifyPassword(String(body.current || ''), u.pw)) fail(400, '현재 비밀번호가 맞지 않습니다');
-  const next = String(body.next || '');
-  if (next.length < MIN_PASSWORD) fail(400, `새 비밀번호는 ${MIN_PASSWORD}자 이상이어야 합니다`);
-  q.setPw.run(hashPassword(next), u.id);
-  q.deleteOtherSessions.run(u.id, auth.tokenId);
-  json(res, 200, { ok: true });
+  json(res, 200, { ok: true, redirect: sso.logoutUrl(`${PUBLIC_URL}/`) }, { 'set-cookie': sessionCookie(req, '', 0) });
 }
 
 async function updateMe(req, res) {
@@ -279,12 +352,13 @@ async function updateMe(req, res) {
 
 async function removeNoteFiles(id) { await fsp.rm(noteDir(id), { recursive: true, force: true }); }
 
-// 탈퇴: 비밀번호 확인 후 계정과 노트를 모두 지운다
+// 이 앱에서 내 데이터 삭제: 아이디를 다시 적어 확인한 뒤 이 서버의 계정과 노트를 모두 지운다
+// (Begent 계정 자체의 탈퇴는 SSO 의 /account/delete)
 async function deleteMe(req, res) {
   const auth = requireAuth(req);
   const body = await readJson(req);
   const u = q.userById.get(auth.user.id);
-  if (!verifyPassword(String(body.password || ''), u.pw)) fail(400, '비밀번호가 맞지 않습니다');
+  if (String(body.confirm || '') !== u.username) fail(400, '확인용 아이디가 맞지 않습니다');
   if (u.is_admin && q.adminCount.get().n <= 1 && q.userCount.get().n > 1) fail(400, '마지막 관리자는 탈퇴할 수 없습니다. 다른 관리자를 먼저 지정하세요');
   const ids = q.noteIdsOf.all(u.id).map((r) => r.id);
   q.deleteUser.run(u.id);
@@ -296,21 +370,8 @@ async function deleteMe(req, res) {
 function listUsers(req, res) {
   requireAdmin(req);
   json(res, 200, {
-    signup: SIGNUP,
     users: q.users.all().map((u) => ({ ...userOut(u), createdAt: u.created_at, lastSeen: u.last_seen, noteCount: u.note_count, doneCount: u.done_count })),
   });
-}
-
-async function createUser(req, res) {
-  requireAdmin(req);
-  const body = await readJson(req);
-  const username = clean(body.username, 64);
-  const password = String(body.password || '');
-  if (!USERNAME_RE.test(username)) fail(400, '아이디는 영문·숫자·. _ - 로 2~32자');
-  if (password.length < MIN_PASSWORD) fail(400, `비밀번호는 ${MIN_PASSWORD}자 이상이어야 합니다`);
-  if (q.userByName.get(username)) fail(409, '이미 있는 아이디입니다');
-  const id = Number(q.insertUser.run(username, hashPassword(password), body.isAdmin ? 1 : 0, now(), clean(body.name, MAX_NAME)).lastInsertRowid);
-  json(res, 201, { user: userOut(q.userById.get(id)) });
 }
 
 async function patchUser(req, res, id) {
@@ -318,12 +379,6 @@ async function patchUser(req, res, id) {
   const u = q.userById.get(Number(id));
   if (!u) fail(404, '계정이 없습니다');
   const body = await readJson(req);
-  if (body.password !== undefined) {
-    const pw = String(body.password);
-    if (pw.length < MIN_PASSWORD) fail(400, `비밀번호는 ${MIN_PASSWORD}자 이상이어야 합니다`);
-    q.setPw.run(hashPassword(pw), u.id);
-    if (u.id !== auth.user.id) q.deleteSessions.run(u.id);
-  }
   if (body.isAdmin !== undefined) {
     const want = body.isAdmin ? 1 : 0;
     if (!want && u.id === auth.user.id) fail(400, '자기 자신의 관리자 권한은 해제할 수 없습니다');
@@ -493,16 +548,16 @@ const mcp = mcpRoutes({ json, oauth, q });
 const NOTE = '([A-Za-z0-9._-]{1,80})';
 const routes = [
   ['GET', /^\/api\/health$/, (req, res) => json(res, 200, { ok: true })],
-  ['GET', /^\/api\/config$/, (req, res) => json(res, 200, { signup: SIGNUP || q.userCount.get().n === 0, mcpUrl: `${process.env.PUBLIC_URL || origin(req)}/mcp` })],
+  ['GET', /^\/api\/config$/, (req, res) => json(res, 200, { mcpUrl: `${PUBLIC_URL}/mcp`, ssoAccountUrl: sso.ssoAccountUrl, ssoSignupUrl: sso.ssoSignupUrl })],
   ['POST', /^\/api\/login$/, login],
   ['POST', /^\/api\/logout$/, logout],
-  ['POST', /^\/api\/signup$/, signup],
+  ['POST', /^\/api\/auth\/sso\/exchange$/, ssoExchange],
+  ['POST', /^\/api\/signup$/, () => fail(410, '가입은 Begent 계정(https://sso.begentgroup.com/signup)에서 합니다')],
   ['GET', /^\/api\/me$/, (req, res) => json(res, 200, { user: requireAuth(req).user })],
   ['PATCH', /^\/api\/me$/, updateMe],
-  ['POST', /^\/api\/me\/password$/, changePassword],
+  ['POST', /^\/api\/me\/password$/, () => fail(410, '비밀번호는 Begent 계정 관리(https://sso.begentgroup.com/account)에서 바꿉니다')],
   ['POST', /^\/api\/me\/delete$/, deleteMe],
   ['GET', /^\/api\/users$/, listUsers],
-  ['POST', /^\/api\/users$/, createUser],
   ['PATCH', /^\/api\/users\/(\d+)$/, (req, res, url, id) => patchUser(req, res, id)],
   ['DELETE', /^\/api\/users\/(\d+)$/, (req, res, url, id) => deleteUser(req, res, id)],
   ['GET', /^\/api\/tokens$/, listTokens],
@@ -547,6 +602,9 @@ const server = http.createServer(async (req, res) => {
   try {
     const method = req.method === 'HEAD' ? 'GET' : req.method;
     if (url.pathname === '/mcp') return await mcp.handle(req, res);
+    if (url.pathname === '/auth/sso/start' && method === 'GET') return ssoStart(req, res, url);
+    if (url.pathname === '/auth/sso/callback' && method === 'GET') return await ssoCallback(req, res, url);
+    if (url.pathname === '/auth/sso/webhook' && method === 'POST') return await ssoWebhook(req, res);
     if (await oauth.handle(req, res, url)) return;
     if (url.pathname.startsWith('/api/')) {
       for (const [m, re, handler] of routes) {

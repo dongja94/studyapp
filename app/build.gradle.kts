@@ -13,8 +13,8 @@ android {
         applicationId = "com.studynote.app"
         minSdk = 29          // Galaxy Tab S6 Lite 이상 (Android 10+)
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
         // 갤럭시 탭은 ARM 기기이므로 x86 네이티브 라이브러리 제외 (APK 용량 절감)
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
@@ -81,6 +81,7 @@ dependencies {
 
     // 백그라운드 AI 처리 (Wi-Fi 연결 시)
     implementation("androidx.work:work-runtime-ktx:2.10.2")
+    implementation("androidx.browser:browser:1.8.0")   // Begent 계정(SSO) 로그인 Custom Tabs
 
     // 카메라 + 사람 분리
     implementation("androidx.camera:camera-camera2:1.4.2")

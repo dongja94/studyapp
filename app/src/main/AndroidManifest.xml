@@ -36,6 +36,21 @@
             </intent-filter>
         </activity>
 
+        <!-- Begent 계정(SSO) 로그인: Custom Tab 에서 돌아오는 주소를 받는다 (SSO 에 등록한 redirect_uri 와 같아야 함) -->
+        <activity
+            android:name=".ai.SsoCallbackActivity"
+            android:exported="true"
+            android:noHistory="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="com.studynote.app" android:path="/oauth/callback" />
+            </intent-filter>
+        </activity>
+
         <!-- 수업 녹음: 화면이 꺼져도 계속 녹음되도록 포그라운드 서비스 -->
         <service
             android:name=".audio.RecordingService"

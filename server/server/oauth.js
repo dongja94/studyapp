@@ -71,7 +71,7 @@ function okRedirect(u) {
 }
 
 export function oauthRoutes(ctx) {
-  const { json, fail, clean, clientIp, origin, getAuth, checkLogin } = ctx;
+  const { json, fail, clean, clientIp, origin, getAuth } = ctx;
   const base = (req) => process.env.PUBLIC_URL || origin(req);
   const resourceMeta = (req) => `${base(req)}/.well-known/oauth-protected-resource/mcp`;
 
@@ -166,9 +166,16 @@ export function oauthRoutes(ctx) {
     const auth = getAuth(req);
     const target = new URL(r.redirectUri).origin;
     const who = auth ? `<p class="oauth-who"><strong>${esc(auth.user.name || auth.user.username)}</strong> (${esc(auth.user.username)}) 계정으로 연결합니다.</p>` : '';
-    const login = auth ? '' : `<p class="muted">스터디노트 아이디로 로그인하세요.</p>
-<label class="field">아이디<input name="username" autocomplete="username" required autofocus></label>
-<label class="field">비밀번호<input name="password" type="password" autocomplete="current-password" required></label>`;
+    // 로그인은 Begent 계정(SSO). 로그인하고 나면 같은 연결 요청 주소로 돌아와 이 화면이 다시 열린다
+    if (!auth) {
+      return page(res, {
+        title: '로그인',
+        body: `<h1>${esc(r.clientName)} 에 스터디노트를 연결합니다</h1>
+<p>먼저 Begent 계정으로 로그인하세요.</p>${error ? `<p class="error">${esc(error)}</p>` : ''}
+<div class="row oauth-actions"><a class="btn primary" href="/auth/sso/start?return=${encodeURIComponent(r.returnPath)}">Begent 계정으로 로그인</a></div>`,
+      });
+    }
+    const login = '';
     page(res, {
       title: '연결 허용',
       formTarget: target,
@@ -178,7 +185,7 @@ export function oauthRoutes(ctx) {
 <p class="muted">노트를 지우거나 비밀번호를 바꾸는 일은 할 수 없습니다. 연결은 스터디노트 웹의 "Claude 연결" 에서 언제든 끊을 수 있습니다.</p>
 ${who}${error ? `<p class="error">${esc(error)}</p>` : ''}
 <form method="post" action="/oauth/authorize"><input type="hidden" name="rid" value="${esc(rid)}">${login}
-<div class="row oauth-actions"><button class="btn" name="action" value="deny" formnovalidate>거부</button><button class="btn primary" name="action" value="allow">허용</button></div></form>`,
+<div class="row oauth-actions"><button class="btn" name="action" value="deny">거부</button><button class="btn primary" name="action" value="allow">허용</button></div></form>`,
     });
   }
 
@@ -205,6 +212,7 @@ ${who}${error ? `<p class="error">${esc(error)}</p>` : ''}
     requests.set(rid, {
       clientId: client.id, clientName: client.name, redirectUri, challenge,
       state: p.get('state') || '', exp: Date.now() + REQUEST_MS,
+      returnPath: url.pathname + url.search,
     });
     consentPage(req, res, rid);
   }
@@ -223,14 +231,8 @@ ${who}${error ? `<p class="error">${esc(error)}</p>` : ''}
       res.end();
     };
     if (body.action !== 'allow') return finish({ error: 'access_denied' });
-    let user = getAuth(req)?.user;
-    if (!user) {
-      try {
-        user = checkLogin(req, clean(body.username, 64), typeof body.password === 'string' ? body.password : '');
-      } catch (e) {
-        return consentPage(req, res, rid, e.message);
-      }
-    }
+    const user = getAuth(req)?.user;
+    if (!user) return consentPage(req, res, rid, '로그인이 풀렸습니다. 다시 로그인하세요.');
     const code = crypto.randomBytes(32).toString('base64url');
     codes.set(code, { clientId: r.clientId, clientName: r.clientName, userId: user.id, redirectUri: r.redirectUri, challenge: r.challenge, exp: Date.now() + CODE_MS });
     finish({ code });

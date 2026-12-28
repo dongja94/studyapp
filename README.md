@@ -22,7 +22,7 @@ S펜 필기와 수업 녹음을 한 화면에서 하고, 칠판 사진은 사람
 ## 필요 환경
 
 - 갤럭시 탭 Android 10 이상 (음성 → 텍스트 전사는 Android 13 이상, Galaxy Tab S7 이상 권장)
-- Claude API 키 (console.anthropic.com) **또는** Claude 커넥터 방식: 스터디노트 서버 계정(https://studynote.begentgroup.com) + claude.ai 커스텀 커넥터
+- Claude API 키 (console.anthropic.com) **또는** Claude 커넥터 방식: Begent 계정(https://sso.begentgroup.com) + claude.ai 커스텀 커넥터
 - 빌드: Android Studio (JDK 17+), Android SDK 36
 
 ## 빌드 & 설치
@@ -39,7 +39,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 
 1. **설정** → AI 정리 방식 선택
    - **API 키**: Claude API 키 입력 후 저장 (기기 Keystore로 암호화 저장)
-   - **Claude 커넥터**: 스터디노트 서버에 로그인(가입) → claude.ai → 설정 → 커넥터 → 커스텀 커넥터 추가에 `https://studynote.begentgroup.com/mcp` 등록 → 연결·허용
+   - **Claude 커넥터**: "Begent 계정으로 로그인" → claude.ai → 설정 → 커넥터 → 커스텀 커넥터 추가에 `https://studynote.begentgroup.com/mcp` 등록 → 연결·허용
 2. **시간표** → 수업 추가 (과목, 요일, 시작/종료 시각)
 3. 갤럭시 **설정 > 일반 > 음성 인식(또는 Google 음성 인식) > 한국어 오프라인 언어팩** 설치 → 녹음 전사를 기기 안에서 처리
 4. 수업 시간에 홈의 **"필기 + 녹음 시작"** → S펜으로 필기, 칠판은 📷 버튼
@@ -81,12 +81,13 @@ app/src/main/java/com/studynote/app/
 
 `server/` — Node 24, 외부 패키지 없음(node:sqlite), Docker. privateebook 서버의 OAuth·MCP 구조를 바탕으로 했습니다.
 
-- **계정**: 웹(https://studynote.begentgroup.com)·앱에서 가입/로그인. **첫 가입자가 관리자**가 되고, 관리자는 웹의 "사용자 관리"에서 계정 생성·비밀번호 재설정·관리자 지정·삭제를 합니다. `SIGNUP=off` 면 관리자만 계정을 만듭니다.
+- **계정**: **Begent 계정(SSO, sso.begentgroup.com)** 으로 로그인합니다 (OIDC + PKCE, `server/server/sso.js`). 웹은 `/auth/sso/start` → `/auth/sso/callback`, 앱은 Custom Tab 으로 `com.studynote.app:/oauth/callback` 을 받아 `POST /api/auth/sso/exchange` 로 서버가 client_secret 으로 교환합니다. 로컬 사용자는 SSO `sub`(`users.sso_sub`)로 연결되고 처음 로그인할 때 만들어집니다. 관리자가 한 명도 없을 때 처음 들어온 사람이 관리자가 되고, 그 뒤로는 웹의 "사용자 관리"에서 지정합니다. 가입·비밀번호·이름 변경·Begent 탈퇴는 SSO 의 `/account` 에서 하고, 웹의 "이 앱에서 내 데이터 삭제"는 이 서버의 계정·노트만 지웁니다. SSO 웹훅(`/auth/sso/webhook`): `user.deleted` → 계정·노트 삭제, `user.updated` → 이름 반영, `user.logout` → 웹·앱 로그인 해제(Claude 연결은 유지).
 - **앱 API**: `PUT /api/notes/{설치번호-s수업번호}` 노트 올리기(같은 내용이면 상태 유지, 바뀌면 '정리 대기'), `GET /api/notes` 상태·판 번호, `GET /api/notes/{id}` 정리 받기, `POST /api/notes/{id}/request` 문제 더 만들기.
 - **MCP** (`/mcp`, Streamable HTTP, OAuth 2.1 + PKCE + 동적 클라이언트 등록): `list_notes`, `get_note`(이미지 포함, 나눠 받기), `save_summary`, `get_summary`, `add_quiz`, 프롬프트 `summarize_pending`. Claude Code 는 웹의 "Claude 연결"에서 API 토큰을 만들어 헤더로 씁니다.
 - **Claude 에 등록**: claude.ai → 설정 → 커넥터 → 커스텀 커넥터 추가 → `https://studynote.begentgroup.com/mcp` → 연결 → 로그인·허용. 대화에서 "스터디노트에서 대기 중인 노트 정리해 줘".
 - **앱 동기화**: 정리 판 번호가 새로우면 받습니다. 수업 상세 화면을 열 때, "결과 확인" 버튼, 15분마다(WorkManager).
-- **배포** (서버 `ssh guest`): `/opt/studynote` 에 `server/` 내용을 두고 `sudo docker compose up -d --build` (127.0.0.1:8100). nginx 설정은 `server/nginx-studynote.begentgroup.com.conf`, 인증서는 certbot webroot(`/var/www/studynote.begentgroup.com`). 데이터는 docker 볼륨 `studynote_studynote-data`.
+- **SSO 설정**: SSO 에 client `studynote` 로 등록되어 있고(redirect: `https://studynote.begentgroup.com/auth/sso/callback`, `com.studynote.app:/oauth/callback`), `SSO_CLIENT_ID/SECRET/WEBHOOK_SECRET` 은 서버의 `/opt/studynote/.env`(root, 600)에만 있습니다. git 에 넣지 않습니다.
+- **배포** (서버 `ssh guest`): `/opt/studynote` 에 `server/` 내용을 두고(`.env` 는 덮어쓰지 않게) `sudo docker compose up -d --build` (127.0.0.1:8100). nginx 설정은 `server/nginx-studynote.begentgroup.com.conf`, 인증서는 certbot webroot(`/var/www/studynote.begentgroup.com`). 데이터는 docker 볼륨 `studynote_studynote-data`.
 
 ## 알려진 제한
 

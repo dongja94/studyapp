@@ -30,13 +30,14 @@ class StudyServer(private val settings: AppSettings) {
     fun sessionIdOf(clientId: String): Long? =
         clientId.removePrefix("${settings.installId}-s").takeIf { it != clientId }?.toLongOrNull()
 
-    suspend fun login(username: String, password: String, signup: Boolean): String = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("username", username).put("password", password).put("client", "android")
-            .put("device", "${Build.MANUFACTURER} ${Build.MODEL}")
-        val res = call("POST", if (signup) "/api/signup" else "/api/login", body.toString(), auth = false)
+    /** Begent 계정(SSO): 앱이 받은 code 를 서버가 교환하고 앱 세션 토큰을 준다 */
+    suspend fun ssoExchange(code: String, verifier: String, redirectUri: String): String = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("code", code).put("code_verifier", verifier).put("redirect_uri", redirectUri)
+            .put("client", "android").put("device", "${Build.MANUFACTURER} ${Build.MODEL}")
+        val res = call("POST", "/api/auth/sso/exchange", body.toString(), auth = false)
         val token = res.getString("token")
         settings.serverToken = token
-        settings.serverUser = res.getJSONObject("user").optString("username", username)
+        settings.serverUser = res.getJSONObject("user").let { u -> u.optString("name").ifBlank { u.optString("username") } }
         token
     }
 

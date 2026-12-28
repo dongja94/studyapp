@@ -5,10 +5,13 @@ services:
     container_name: studynote
     restart: unless-stopped
     environment:
-      # 회원가입 (off 면 관리자만 계정을 만든다. 첫 가입자는 항상 가입되며 관리자가 된다)
-      SIGNUP: ${SIGNUP:-on}
       MAX_NOTE_MB: ${MAX_NOTE_MB:-300}
       PUBLIC_URL: ${PUBLIC_URL:-https://studynote.begentgroup.com}
+      # Begent SSO (값은 서버의 /opt/studynote/.env 에만 둔다. git 에 넣지 않는다)
+      SSO_ISSUER: ${SSO_ISSUER:-https://sso.begentgroup.com}
+      SSO_CLIENT_ID: ${SSO_CLIENT_ID:-}
+      SSO_CLIENT_SECRET: ${SSO_CLIENT_SECRET:-}
+      SSO_WEBHOOK_SECRET: ${SSO_WEBHOOK_SECRET:-}
     ports:
       - "127.0.0.1:${HOST_PORT:-8100}:3000"
     volumes:

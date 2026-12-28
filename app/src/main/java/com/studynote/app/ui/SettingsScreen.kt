@@ -31,6 +31,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +48,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.studynote.app.ai.ServerSyncWorker
+import com.studynote.app.ai.SsoLogin
 import com.studynote.app.ai.StudyServer
 import com.studynote.app.ai.Transcriber
 import kotlinx.coroutines.launch
@@ -144,65 +147,52 @@ private fun ModeRow(title: String, desc: String, selected: Boolean, onClick: () 
     }
 }
 
-/** 스터디노트 서버 로그인·가입 + Claude 에 커넥터 등록 안내 */
+/** 스터디노트 서버 로그인(Begent 계정) + Claude 에 커넥터 등록 안내 */
 @Composable
 private fun ConnectorSettings(settings: AppSettings) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     var server by remember { mutableStateOf(settings.serverUrl) }
-    var user by remember { mutableStateOf(settings.serverUser) }
-    var password by remember { mutableStateOf("") }
     var loggedIn by remember { mutableStateOf(settings.serverLoggedIn) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val mcpUrl = "${server.trim().trimEnd('/')}/mcp"
-
-    fun auth(signup: Boolean) {
-        busy = true; error = null
-        settings.serverUrl = server
-        scope.launch {
-            try {
-                StudyServer(settings).login(user.trim(), password, signup)
-                password = ""; loggedIn = true
-                ServerSyncWorker.schedulePeriodic(ctx)
-                ServerSyncWorker.syncNow(ctx)
-                Toast.makeText(ctx, if (signup) "가입하고 로그인했습니다" else "로그인했습니다", Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {
-                error = e.message ?: "연결하지 못했습니다"
-            } finally { busy = false }
+    val sso by SsoLogin.state.collectAsState()
+    LaunchedEffect(sso) {
+        when (val st = sso) {
+            is SsoLogin.State.Done -> { loggedIn = true; Toast.makeText(ctx, "${st.username} 님, 로그인했습니다", Toast.LENGTH_SHORT).show() }
+            else -> loggedIn = settings.serverLoggedIn
         }
     }
+    val mcpUrl = "${server.trim().trimEnd('/')}/mcp"
 
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("스터디노트 서버", style = MaterialTheme.typography.titleMedium)
             if (loggedIn) {
-                Text("${settings.serverUser} 계정으로 로그인됨 · ${settings.serverUrl}")
+                Text("${settings.serverUser} 님 (Begent 계정)으로 로그인됨 · ${settings.serverUrl}")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { ServerSyncWorker.syncNow(ctx); Toast.makeText(ctx, "서버의 정리를 확인합니다", Toast.LENGTH_SHORT).show() }) { Text("지금 정리 가져오기") }
+                    TextButton(onClick = { SsoLogin.openAccount(ctx) }) { Text("Begent 계정 관리") }
                     TextButton(onClick = {
                         scope.launch { StudyServer(settings).logout(); loggedIn = false; ServerSyncWorker.schedulePeriodic(ctx) }
                     }) { Text("로그아웃") }
                 }
             } else {
                 OutlinedTextField(server, { server = it }, label = { Text("서버 주소") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(user, { user = it }, label = { Text("아이디") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(
-                    password, { password = it }, label = { Text("비밀번호 (8자 이상)") }, singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
-                )
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(enabled = !busy && user.isNotBlank() && password.isNotEmpty(), onClick = { auth(false) }) { Text("로그인") }
-                    OutlinedButton(enabled = !busy && user.isNotBlank() && password.length >= 8, onClick = { auth(true) }) { Text("가입하기") }
+                Text("Begent 통합 계정으로 로그인합니다. 계정이 없으면 로그인 화면에서 가입할 수 있습니다.", style = MaterialTheme.typography.bodySmall)
+                when (val st = sso) {
+                    is SsoLogin.State.Failed -> Text(st.message, color = MaterialTheme.colorScheme.error)
+                    SsoLogin.State.Working -> Text("로그인 확인 중…", color = MaterialTheme.colorScheme.secondary)
+                    else -> {}
+                }
+                Button(enabled = sso != SsoLogin.State.Working, onClick = { settings.serverUrl = server; SsoLogin.start(ctx) }) {
+                    Text("Begent 계정으로 로그인")
                 }
             }
             HorizontalDivider()
             Text("Claude 에 커넥터 등록 (처음 한 번)", style = MaterialTheme.typography.titleSmall)
             Text(
                 "1. claude.ai → 설정 → 커넥터 → 커스텀 커넥터 추가\n" +
-                    "2. 이름 \"스터디노트\", 주소에 아래 URL 을 넣고 추가 → 연결 → 스터디노트 아이디로 로그인·허용\n" +
+                    "2. 이름 \"스터디노트\", 주소에 아래 URL 을 넣고 추가 → 연결 → Begent 계정으로 로그인·허용\n" +
                     "3. 수업을 마치면 노트가 Wi-Fi 에서 서버로 올라갑니다. Claude 에서 \"스터디노트에서 대기 중인 노트 정리해 줘\" 라고 하면\n" +
                     "   Claude 가 정리를 저장하고, 앱이 자동으로 가져와 AI 정리 화면에 보여 줍니다.",
                 style = MaterialTheme.typography.bodySmall,
