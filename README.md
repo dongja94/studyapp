@@ -22,7 +22,7 @@ S펜 필기와 수업 녹음을 한 화면에서 하고, 칠판 사진은 사람
 ## 필요 환경
 
 - 갤럭시 탭 Android 10 이상 (음성 → 텍스트 전사는 Android 13 이상, Galaxy Tab S7 이상 권장)
-- Claude API 키 (console.anthropic.com)
+- Claude API 키 (console.anthropic.com) **또는** Claude 커넥터 방식: 스터디노트 서버 계정(https://studynote.begentgroup.com) + claude.ai 커스텀 커넥터
 - 빌드: Android Studio (JDK 17+), Android SDK 36
 
 ## 빌드 & 설치
@@ -37,11 +37,14 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 
 ## 처음 사용
 
-1. **설정** → Claude API 키 입력 후 저장 (기기 Keystore로 암호화 저장)
+1. **설정** → AI 정리 방식 선택
+   - **API 키**: Claude API 키 입력 후 저장 (기기 Keystore로 암호화 저장)
+   - **Claude 커넥터**: 스터디노트 서버에 로그인(가입) → claude.ai → 설정 → 커넥터 → 커스텀 커넥터 추가에 `https://studynote.begentgroup.com/mcp` 등록 → 연결·허용
 2. **시간표** → 수업 추가 (과목, 요일, 시작/종료 시각)
 3. 갤럭시 **설정 > 일반 > 음성 인식(또는 Google 음성 인식) > 한국어 오프라인 언어팩** 설치 → 녹음 전사를 기기 안에서 처리
 4. 수업 시간에 홈의 **"필기 + 녹음 시작"** → S펜으로 필기, 칠판은 📷 버튼
 5. **수업 종료** → Wi-Fi 연결 + 수업 시간이 끝나면 AI 정리가 자동 실행 (알림으로 진행 표시)
+   - Claude 커넥터 방식이면 노트가 서버로 올라가고, Claude 에서 "스터디노트에서 대기 중인 노트 정리해 줘" 라고 하면 정리가 앱으로 돌아옵니다
 
 ## 구조
 
