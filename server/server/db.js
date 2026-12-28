@@ -61,6 +61,17 @@ if (!db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'sso_su
 }
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_sso_sub ON users(sso_sub) WHERE sso_sub IS NOT NULL');
 
+// Claude 커넥터 로그인 계정(관리 계정): 학생(member)이 정한 관리 계정(manager)으로 로그인한 Claude 가
+// MCP 도구에 학생 ID 를 넘겨 그 학생의 노트를 읽고 정리를 저장할 수 있다. 학생이 정하고 학생이 해제한다 (관리 계정도 해제 가능)
+db.exec(`
+  CREATE TABLE IF NOT EXISTS delegations (
+    member_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    manager_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS delegations_manager ON delegations(manager_id);
+`);
+
 export const now = () => Date.now();
 
 export function hashPassword(pw) {

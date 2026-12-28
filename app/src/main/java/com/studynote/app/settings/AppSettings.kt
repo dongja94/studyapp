@@ -44,6 +44,16 @@ class AppSettings(context: Context) {
         get() = prefs.getString("serverUser", "") ?: ""
         set(value) = prefs.edit().putString("serverUser", value).apply()
 
+    /** 스터디노트 서버의 내 ID (Claude 에 알려 주는 ID) */
+    var serverUsername: String
+        get() = prefs.getString("serverUsername", "") ?: ""
+        set(value) = prefs.edit().putString("serverUsername", value).apply()
+
+    /** Claude 커넥터 로그인 계정 (관리 계정) ID. 비면 내 계정으로 연결. 서버 값을 따라 저장해 둔다 */
+    var connectorManager: String
+        get() = prefs.getString("connectorManager", "") ?: ""
+        set(value) = prefs.edit().putString("connectorManager", value).apply()
+
     val serverLoggedIn get() = serverToken.isNotBlank()
 
     /** 이 기기 설치를 구별하는 번호 (서버의 노트 번호 = 설치 번호-수업 번호) */

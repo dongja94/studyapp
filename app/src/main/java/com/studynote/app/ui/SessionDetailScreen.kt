@@ -106,6 +106,10 @@ fun SessionDetailScreen(sessionId: Long, onBack: () -> Unit, openNote: (Int) -> 
     val result by remember { repo.db.study().observeResult(sessionId) }.collectAsState(null)
     val questions by remember { repo.db.study().observeQuestions(sessionId) }.collectAsState(emptyList())
     val cards by remember { repo.db.study().observeCards(sessionId) }.collectAsState(emptyList())
+    val bookRefs by remember { repo.db.ebooks().observeRefs(sessionId) }.collectAsState(emptyList())
+    val books by remember(session?.subject) {
+        session?.subject?.let { repo.db.ebooks().observeForSubject(it) } ?: kotlinx.coroutines.flow.flowOf(emptyList())
+    }.collectAsState(emptyList())
     var tab by remember { mutableIntStateOf(0) }
     var blockReason by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -166,7 +170,7 @@ fun SessionDetailScreen(sessionId: Long, onBack: () -> Unit, openNote: (Int) -> 
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (tab) {
                     0 -> SummaryTab(json)
-                    1 -> PagesTab(pages, json, openNote)
+                    1 -> PagesTab(pages, json, openNote, bookRefs, books.associate { it.id to it.title })
                     2 -> PhotosTab(photos, json, onDelete = { p -> scope.launch { repo.db.media().deletePhoto(p) } })
                     3 -> TranscriptTab(result?.transcript.orEmpty(), recordings.sumOf { it.durationMs }) { ms ->
                         player.playAt(ms, recordings)
@@ -198,13 +202,16 @@ private fun AiStatusBar(
     status: String, error: String?, blockReason: String?, hasResult: Boolean,
     connector: Boolean, onSync: () -> Unit, onRequest: () -> Unit,
 ) {
+    val ctx = LocalContext.current
+    val settings = remember { AppSettings(ctx) }
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val (bg, text) = when (status) {
         AiStatus.PROCESSING -> MaterialTheme.colorScheme.primaryContainer to
             if (connector) "녹음을 전사하고 노트를 스터디노트 서버에 올리는 중…" else "AI가 수업을 정리하고 있습니다… (녹음 전사 → 요약 → 문제 출제)"
         AiStatus.QUEUED -> MaterialTheme.colorScheme.secondaryContainer to
             "${if (connector) "서버에 올리기 예약됨" else "AI 정리 예약됨"} · ${error ?: blockReason ?: "곧 처리됩니다"}"
         AiStatus.WAITING -> MaterialTheme.colorScheme.secondaryContainer to
-            "노트를 서버에 올렸습니다 · ${error ?: ServerSyncWorker.WAITING_MESSAGE}"
+            "노트를 서버에 올렸습니다 · ${ServerSyncWorker.waitingMessage(settings)}"
         AiStatus.ERROR -> MaterialTheme.colorScheme.errorContainer to "AI 정리 실패: ${error ?: "알 수 없는 오류"}"
         AiStatus.DONE -> MaterialTheme.colorScheme.tertiaryContainer to "AI 정리 완료"
         else -> MaterialTheme.colorScheme.surfaceVariant to "아직 AI 정리를 하지 않았습니다. 수업 중에는 AI를 사용하지 않고, Wi-Fi 연결 시 처리합니다."
@@ -214,6 +221,12 @@ private fun AiStatusBar(
         Icon(Icons.Default.AutoAwesome, null)
         Spacer(Modifier.width(8.dp))
         Text(text, Modifier.weight(1f))
+        if (connector && status == AiStatus.WAITING) {
+            TextButton(onClick = {
+                clipboard.setText(androidx.compose.ui.text.AnnotatedString(ServerSyncWorker.requestText(settings)))
+                android.widget.Toast.makeText(ctx, "요청 문구를 복사했습니다. Claude 에 붙여 넣으세요", android.widget.Toast.LENGTH_SHORT).show()
+            }) { Text("요청 문구 복사") }
+        }
         if (connector && (status == AiStatus.WAITING || status == AiStatus.DONE)) {
             TextButton(onClick = onSync) { Text("결과 확인") }
         }
@@ -285,7 +298,10 @@ private fun Section(title: String, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun PagesTab(pages: List<NotePage>, json: JSONObject?, openNote: (Int) -> Unit) {
+private fun PagesTab(
+    pages: List<NotePage>, json: JSONObject?, openNote: (Int) -> Unit,
+    bookRefs: List<com.studynote.app.data.NoteBookRef>, bookTitles: Map<Long, String>,
+) {
     val notes = remember(json) { json?.optJSONArray("pageNotes").objects().associate { it.optInt("page") to it.optString("text") } }
     LazyVerticalGrid(GridCells.Adaptive(340.dp), Modifier.fillMaxSize().padding(12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -302,6 +318,10 @@ private fun PagesTab(pages: List<NotePage>, json: JSONObject?, openNote: (Int) -
                     Box(Modifier.fillMaxWidth().aspectRatio(if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height else 4f / 3f)
                         .border(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
                         thumb?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize()) }
+                    }
+                    com.studynote.app.data.describeBookRefs(bookRefs.filter { it.pageId == p.id }, bookTitles).forEach {
+                        Text("교재 $it", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline,
+                            modifier = Modifier.padding(top = 4.dp))
                     }
                     notes?.get(i + 1)?.takeIf { it.isNotBlank() }?.let {
                         Spacer(Modifier.height(6.dp))

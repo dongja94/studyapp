@@ -38,13 +38,43 @@ class StudyServer(private val settings: AppSettings) {
         val token = res.getString("token")
         settings.serverToken = token
         settings.serverUser = res.getJSONObject("user").let { u -> u.optString("name").ifBlank { u.optString("username") } }
+        settings.serverUsername = res.getJSONObject("user").optString("username")
         token
+    }
+
+    /** Claude 커넥터 로그인 계정: 내 ID, 내가 정한 관리 계정, 나를 관리 계정으로 정한 사람들 */
+    data class Delegation(val username: String, val manager: String?, val managerName: String, val members: List<String>)
+
+    private fun delegationOf(o: JSONObject): Delegation {
+        val m = o.optJSONObject("manager")
+        val arr = o.optJSONArray("members")
+        val d = Delegation(
+            username = o.optJSONObject("user")?.optString("username").orEmpty(),
+            manager = m?.optString("username")?.takeIf { it.isNotBlank() },
+            managerName = m?.optString("name").orEmpty(),
+            members = List(arr?.length() ?: 0) { arr!!.getJSONObject(it).optString("username") },
+        )
+        if (d.username.isNotBlank()) settings.serverUsername = d.username
+        settings.connectorManager = d.manager.orEmpty()
+        return d
+    }
+
+    suspend fun delegation(): Delegation = withContext(Dispatchers.IO) { delegationOf(call("GET", "/api/me/delegation", null)) }
+
+    /** 관리 계정 정하기 (빈 값이면 비움 = 내 계정으로 연결) */
+    suspend fun setManager(username: String): Delegation = withContext(Dispatchers.IO) {
+        delegationOf(
+            if (username.isBlank()) call("DELETE", "/api/me/manager", null)
+            else call("PUT", "/api/me/manager", JSONObject().put("username", username.trim()).toString())
+        )
     }
 
     suspend fun logout() = withContext(Dispatchers.IO) {
         runCatching { call("POST", "/api/logout", "{}") }
         settings.serverToken = ""
         settings.serverUser = ""
+        settings.serverUsername = ""
+        settings.connectorManager = ""
     }
 
     /** 노트 올리기. 이미지는 base64 로 바로 흘려 보내 메모리를 아낀다. 반환: 서버의 note JSON */

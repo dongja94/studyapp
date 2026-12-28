@@ -205,6 +205,15 @@ interface EbookDao {
     @Query("SELECT * FROM ebook_mark_sessions WHERE sessionId = :sessionId ORDER BY ebookId, unit")
     suspend fun markedInSession(sessionId: Long): List<EbookMarkSession>
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun addRef(r: NoteBookRef)
+
+    @Query("SELECT * FROM note_book_refs WHERE sessionId = :sessionId ORDER BY at")
+    fun observeRefs(sessionId: Long): Flow<List<NoteBookRef>>
+
+    @Query("SELECT * FROM note_book_refs WHERE sessionId = :sessionId ORDER BY at")
+    suspend fun refs(sessionId: Long): List<NoteBookRef>
+
     @Query("DELETE FROM ebook_mark_sessions WHERE sessionId = :sessionId")
     suspend fun forgetSession(sessionId: Long)
 }

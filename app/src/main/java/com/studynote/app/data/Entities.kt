@@ -201,3 +201,27 @@ data class EbookMarkSession(
     val sessionId: Long,
     val markedAt: Long = System.currentTimeMillis(),
 )
+
+/**
+ * 노트 페이지를 쓰는 동안 펼쳐 보던 교재 위치. 필기·키보드 입력을 할 때 교재 화면 가운데 있던 블록/쪽을 기록한다.
+ * unit = EPUB 블록 번호 또는 PDF 쪽 번호, label = 사람이 읽는 위치 (예: "3장 제목 · 24%", "12쪽")
+ */
+@Entity(
+    tableName = "note_book_refs",
+    primaryKeys = ["pageId", "ebookId", "unit"],
+    foreignKeys = [
+        ForeignKey(NotePage::class, ["id"], ["pageId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(Ebook::class, ["id"], ["ebookId"], onDelete = ForeignKey.CASCADE),
+    ],
+    indices = [Index("sessionId"), Index("ebookId")],
+)
+data class NoteBookRef(
+    val pageId: Long,
+    val ebookId: Long,
+    val unit: Int,
+    val sessionId: Long,
+    /** EPUB 블록 앞부분 (번호가 어긋나도 같은 문단을 찾는 기준). PDF 는 "" */
+    val anchor: String,
+    val label: String,
+    val at: Long = System.currentTimeMillis(),
+)

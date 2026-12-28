@@ -66,6 +66,12 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.foundation.layout.widthIn
+import com.studynote.app.data.NoteBookRef
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconToggleButton
@@ -156,13 +162,23 @@ fun NoteScreen(
     var level by remember { mutableFloatStateOf(0f) }
     // 교재 ebook (과목에 등록한 EPUB/PDF 를 필기 옆에 펼쳐 봄)
     val panePrefs = remember { ctx.getSharedPreferences("ebook_pane", android.content.Context.MODE_PRIVATE) }
-    var bookOn by remember { mutableStateOf(panePrefs.getBoolean("open", false)) }
+    // 과목에 교재가 있으면 기본으로 펼친다. 그 과목에서 닫으면 다음에도 닫힌 채로 시작
+    val subjectKey = session?.subject
+    var bookOn by remember(subjectKey) { mutableStateOf(subjectKey != null && panePrefs.getBoolean("open_$subjectKey", true)) }
     var paneRatio by remember { mutableFloatStateOf(panePrefs.getFloat("ratio", 0.5f)) }
     var shelfOpen by remember { mutableStateOf(false) }
     val subjectBooks by remember(session?.subject) {
         session?.subject?.let { repo.db.ebooks().observeForSubject(it) } ?: flowOf(emptyList())
     }.collectAsState(emptyList())
-    fun setBookOn(on: Boolean) { bookOn = on; panePrefs.edit().putBoolean("open", on).apply() }
+    fun setBookOn(on: Boolean) {
+        bookOn = on
+        subjectKey?.let { panePrefs.edit().putBoolean("open_$it", on).apply() }
+    }
+    // 노트를 쓰는 동안 보던 교재 위치 (페이지별 기록)
+    var bookSpot by remember { mutableStateOf<BookSpot?>(null) }
+    var bookJump by remember { mutableStateOf<BookJump?>(null) }
+    val bookRefs by remember { repo.db.ebooks().observeRefs(sessionId) }.collectAsState(emptyList())
+    val recordedRefs = remember { mutableSetOf<Triple<Long, Long, Int>>() }
     val player = remember { SessionAudioPlayer() }
     var playing by remember { mutableStateOf(false) }
     player.onStateChanged = { playing = it }
@@ -182,6 +198,16 @@ fun NoteScreen(
     val textAudio = remember { mutableMapOf<Long, Pair<Long, Long>>() }
 
     fun currentPage() = pages.getOrNull(index)
+
+    /** 필기·입력할 때: 지금 페이지에 교재 화면 가운데 위치를 기록 (같은 곳은 한 번만) */
+    fun recordBookSpot() {
+        val page = currentPage() ?: return
+        val spot = bookSpot ?: return
+        if (!recordedRefs.add(Triple(page.id, spot.ebookId, spot.unit))) return
+        StudyApp.appScope.launch {
+            repo.db.ebooks().addRef(NoteBookRef(page.id, spot.ebookId, spot.unit, sessionId, spot.anchor, spot.label))
+        }
+    }
 
     /** 현재 페이지의 펜 필기 + 키보드 텍스트를 저장 */
     fun persistCurrent(w: Int? = null, h: Int? = null) {
@@ -301,6 +327,7 @@ fun NoteScreen(
     pageView.paper = paper
     inkView.onStrokesChanged = {
         canUndo = inkView.canUndo(); canRedo = inkView.canRedo()
+        recordBookSpot()
         saveSoon()
     }
     pageView.text.onTextEdited = {
@@ -310,6 +337,7 @@ fun NoteScreen(
             val r = textAudio[id]
             textAudio[id] = if (r == null) ms to ms else minOf(r.first, ms) to maxOf(r.second, ms)
         }
+        recordBookSpot()
         saveSoon()
     }
     pageView.text.onOverflow = {
@@ -338,6 +366,40 @@ fun NoteScreen(
             IconButton(onClick = { goTo(index - 1) }, enabled = index > 0) { Icon(Icons.AutoMirrored.Filled.NavigateBefore, "이전 페이지") }
             Text("${index + 1} / ${pages.size}", style = MaterialTheme.typography.titleMedium)
             IconButton(onClick = { goTo(index + 1) }, enabled = index < pages.lastIndex) { Icon(Icons.AutoMirrored.Filled.NavigateNext, "다음 페이지") }
+            // 이 페이지를 쓸 때 보던 교재 위치 → 누르면 교재를 그곳으로
+            val pageRefs = bookRefs.filter { it.pageId == currentPage()?.id }
+            if (pageRefs.isNotEmpty() && subjectBooks.isNotEmpty()) {
+                var refMenu by remember { mutableStateOf(false) }
+                fun open(r: NoteBookRef) {
+                    setBookOn(true)
+                    bookJump = BookJump(r.ebookId, r.unit, r.anchor, (bookJump?.nonce ?: 0) + 1)
+                }
+                Box {
+                    AssistChip(
+                        onClick = { if (pageRefs.size == 1) open(pageRefs[0]) else refMenu = true },
+                        leadingIcon = { Icon(Icons.Default.Bookmark, null, Modifier.size(16.dp)) },
+                        label = {
+                            Text(
+                                pageRefs.last().label + if (pageRefs.size > 1) " 외 ${pageRefs.size - 1}" else "",
+                                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 180.dp),
+                            )
+                        },
+                    )
+                    DropdownMenu(expanded = refMenu, onDismissRequest = { refMenu = false }) {
+                        Text(
+                            "이 페이지를 쓸 때 본 교재", style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.outline, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
+                        pageRefs.forEach { r ->
+                            val title = subjectBooks.firstOrNull { it.id == r.ebookId }?.title.orEmpty()
+                            DropdownMenuItem(
+                                text = { Text(if (subjectBooks.size > 1) "$title · ${r.label}" else r.label) },
+                                onClick = { refMenu = false; open(r) },
+                            )
+                        }
+                    }
+                }
+            }
             FilledTonalButton(onClick = { newPage() }) {
                 Icon(Icons.Default.NoteAdd, null); Spacer(Modifier.width(4.dp)); Text("다음 장")
             }
@@ -469,6 +531,8 @@ fun NoteScreen(
                         panePrefs.edit().putFloat("ratio", paneRatio).apply()
                     },
                     onClose = { setBookOn(false) },
+                    onSpot = { bookSpot = it },
+                    jump = bookJump,
                 )
             },
             modifier = Modifier.fillMaxWidth().weight(1f),

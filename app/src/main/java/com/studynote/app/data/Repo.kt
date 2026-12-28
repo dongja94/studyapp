@@ -79,3 +79,15 @@ class Repo(private val ctx: Context) {
         val INTERVALS = listOf(1L, 3L, 7L, 14L, 30L)
     }
 }
+
+/**
+ * 노트 페이지에 기록된 교재 위치를 교재별 한 줄로 ("교재: 12쪽, 13쪽" / 많으면 "교재: 12쪽 ~ 20쪽 (6곳)").
+ * titles 는 교재 id → 제목. 제목을 모르는(지운) 교재는 뺀다.
+ */
+fun describeBookRefs(refs: List<NoteBookRef>, titles: Map<Long, String>): List<String> =
+    refs.groupBy { it.ebookId }.mapNotNull { (id, list) ->
+        val title = titles[id] ?: return@mapNotNull null
+        val labels = list.sortedBy { it.unit }.map { it.label }.distinct()
+        val where = if (labels.size <= 3) labels.joinToString(", ") else "${labels.first()} ~ ${labels.last()} (${labels.size}곳)"
+        "$title: $where"
+    }

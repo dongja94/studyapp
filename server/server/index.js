@@ -78,6 +78,18 @@ const q = {
   setRequest: db.prepare('UPDATE notes SET request = ? WHERE id = ?'),
   deleteNote: db.prepare('DELETE FROM notes WHERE id = ?'),
   noteIdsOf: db.prepare('SELECT id FROM notes WHERE user_id = ?'),
+
+  // Claude 커넥터 로그인 계정(관리 계정) ↔ 학생
+  managerOf: db.prepare(`SELECT u.id, u.username, u.name, d.created_at FROM delegations d JOIN users u ON u.id = d.manager_id WHERE d.member_id = ?`),
+  membersOf: db.prepare(`SELECT u.id, u.username, u.name, d.created_at,
+      (SELECT COUNT(*) FROM notes n WHERE n.user_id = u.id AND (n.status = 'pending' OR n.request IS NOT NULL)) AS todo_count,
+      (SELECT COUNT(*) FROM notes n WHERE n.user_id = u.id) AS note_count
+    FROM delegations d JOIN users u ON u.id = d.member_id WHERE d.manager_id = ? ORDER BY u.username`),
+  memberByName: db.prepare(`SELECT u.id, u.username, u.name FROM delegations d JOIN users u ON u.id = d.member_id
+    WHERE d.manager_id = ? AND u.username = ?`),
+  setManager: db.prepare('INSERT INTO delegations (member_id, manager_id, created_at) VALUES (?, ?, ?) ON CONFLICT(member_id) DO UPDATE SET manager_id = excluded.manager_id, created_at = excluded.created_at'),
+  clearManager: db.prepare('DELETE FROM delegations WHERE member_id = ?'),
+  removeMember: db.prepare('DELETE FROM delegations WHERE member_id = ? AND manager_id = ?'),
 };
 
 const userOut = (u) => ({ id: u.id, username: u.username, name: u.name || '', isAdmin: !!u.is_admin });
@@ -350,6 +362,46 @@ async function updateMe(req, res) {
   json(res, 200, { user: userOut(q.userById.get(auth.user.id)) });
 }
 
+// ---------- Claude 커넥터 로그인 계정 (관리 계정) ----------
+function delegationOut(userId) {
+  const m = q.managerOf.get(userId);
+  return {
+    manager: m ? { username: m.username, name: m.name || '', since: m.created_at } : null,
+    members: q.membersOf.all(userId).map((u) => ({ id: u.id, username: u.username, name: u.name || '', since: u.created_at, todoCount: u.todo_count, noteCount: u.note_count })),
+  };
+}
+
+function getDelegation(req, res) {
+  const auth = requireAuth(req);
+  json(res, 200, { user: auth.user, ...delegationOut(auth.user.id) });
+}
+
+// 학생이 관리 계정을 정한다: 그 계정으로 로그인한 Claude 가 이 학생의 노트를 읽고 정리를 저장할 수 있게 된다
+async function setManager(req, res) {
+  const auth = requireAuth(req);
+  const body = await readJson(req);
+  const name = clean(body.username, 64);
+  if (!name) fail(400, '관리 계정의 ID 를 적으세요');
+  const m = q.userByName.get(name);
+  if (!m) fail(404, `'${name}' 계정이 스터디노트 서버에 없습니다. 그 계정으로 한 번 로그인(앱 또는 웹)해야 지정할 수 있습니다`);
+  if (m.id === auth.user.id) fail(400, '자기 자신은 지정할 필요가 없습니다 (비워 두면 내 계정으로 연결합니다)');
+  q.setManager.run(auth.user.id, m.id, now());
+  json(res, 200, { user: auth.user, ...delegationOut(auth.user.id) });
+}
+
+function clearManager(req, res) {
+  const auth = requireAuth(req);
+  q.clearManager.run(auth.user.id);
+  json(res, 200, { user: auth.user, ...delegationOut(auth.user.id) });
+}
+
+// 관리 계정이 학생을 목록에서 뺀다 (그 학생의 노트에 더는 접근하지 않음)
+function removeMember(req, res, id) {
+  const auth = requireAuth(req);
+  if (!q.removeMember.run(Number(id), auth.user.id).changes) fail(404, '관리하는 계정이 아닙니다');
+  json(res, 200, { user: auth.user, ...delegationOut(auth.user.id) });
+}
+
 async function removeNoteFiles(id) { await fsp.rm(noteDir(id), { recursive: true, force: true }); }
 
 // 이 앱에서 내 데이터 삭제: 아이디를 다시 적어 확인한 뒤 이 서버의 계정과 노트를 모두 지운다
@@ -557,6 +609,10 @@ const routes = [
   ['PATCH', /^\/api\/me$/, updateMe],
   ['POST', /^\/api\/me\/password$/, () => fail(410, '비밀번호는 Begent 계정 관리(https://sso.begentgroup.com/account)에서 바꿉니다')],
   ['POST', /^\/api\/me\/delete$/, deleteMe],
+  ['GET', /^\/api\/me\/delegation$/, getDelegation],
+  ['PUT', /^\/api\/me\/manager$/, setManager],
+  ['DELETE', /^\/api\/me\/manager$/, clearManager],
+  ['DELETE', /^\/api\/me\/members\/(\d+)$/, (req, res, url, id) => removeMember(req, res, id)],
   ['GET', /^\/api\/users$/, listUsers],
   ['PATCH', /^\/api\/users\/(\d+)$/, (req, res, url, id) => patchUser(req, res, id)],
   ['DELETE', /^\/api\/users\/(\d+)$/, (req, res, url, id) => deleteUser(req, res, id)],

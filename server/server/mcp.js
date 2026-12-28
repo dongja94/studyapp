@@ -28,6 +28,10 @@ save_summary 의 각 항목:
 - reviewTips: 복습 순서와 방법 (오늘/3일 후/1주 후) / unclearParts: 선생님께 확인하면 좋을 불확실한 부분`;
 
 const INSTRUCTIONS = `스터디노트(studynote) 서버입니다. 학생이 태블릿 앱에서 올린 수업 노트를 읽고 정리해 저장하면, 앱이 그 정리를 가져가 보여 줍니다.
+계정: 이 커넥터에 로그인한 계정 자신의 노트와, 그 계정을 'Claude 커넥터 로그인 계정'으로 지정한 학생들(관리하는 계정)의 노트를 다룰 수 있습니다.
+- 사용자가 자기 스터디노트 ID 를 알려 주며 요청하면 (예: "ID kim 의 노트 정리해 줘") 모든 도구에 user="kim" 을 넘기세요.
+- ID 를 말하지 않으면 user 를 비웁니다 (로그인한 계정 자신). list_users 로 관리하는 계정과 각자의 대기 노트 수를 볼 수 있습니다.
+- 관리하지 않는 ID 는 거절됩니다. 그 학생이 앱 설정에서 이 계정을 'Claude 커넥터 로그인 계정'으로 적어야 합니다.
 작업 순서:
 1. list_notes 로 정리를 기다리는 노트(기본)를 찾습니다.
 2. get_note 로 노트 자료를 모두 받습니다. 이미지가 많으면 여러 번에 나눠 오니, 안내하는 from 으로 끝까지 받으세요.
@@ -39,6 +43,14 @@ ${GUIDE}`;
 
 const int = (v, d) => (Number.isFinite(Number(v)) ? Math.trunc(Number(v)) : d);
 const fmtTime = (ms) => (ms ? new Date(ms + 9 * 3600 * 1000).toISOString().slice(0, 16).replace('T', ' ') : '');
+
+// 모든 도구 공통: 노트 주인 (관리하는 학생의 ID). 비우면 로그인한 계정
+const USER_PROP = {
+  user: {
+    type: 'string',
+    description: '노트 주인의 스터디노트 ID. 사용자가 자기 ID 를 알려 주며 요청했으면 그 ID, 아니면 비움 (커넥터에 로그인한 계정)',
+  },
+};
 
 // ---------- save_summary / add_quiz 입력 스키마 (앱의 Schemas.lecture 와 같은 모양) ----------
 const str = { type: 'string' };
@@ -117,10 +129,26 @@ function normSummary(a) {
 export function mcpRoutes(ctx) {
   const { json, oauth, q } = ctx;
 
-  function noteOf(auth, id) {
-    const n = q.noteById.get(int(id, -1), auth.user.id);
-    if (!n) err(`노트 ${id} 을(를) 찾을 수 없습니다. list_notes 로 번호를 확인하세요.`);
-    return n;
+  // 노트 주인: user 가 비었거나 자신이면 로그인한 계정, 아니면 이 계정을 관리 계정으로 지정한 학생
+  function ownerOf(auth, user) {
+    const name = text(user, 64).trim();
+    if (!name || name.toLowerCase() === auth.user.username.toLowerCase()) return { ...auth.user, self: true };
+    const m = q.memberByName.get(auth.user.id, name);
+    if (!m) {
+      err(`'${name}' 은(는) 이 커넥터 계정(${auth.user.username})이 관리하는 계정이 아닙니다. ` +
+        `그 학생이 스터디노트 앱 설정의 'Claude 커넥터 로그인 계정'에 ${auth.user.username} 을(를) 적었는지, ID 가 맞는지 확인하세요. list_users 로 관리하는 계정을 볼 수 있습니다.`);
+    }
+    return { id: m.id, username: m.username, name: m.name || '', self: false };
+  }
+  // 다음 호출 안내에 붙일 user 인자
+  const ua = (o) => (o.self ? '' : `, user="${o.username}"`);
+  const who = (o) => (o.self ? '' : ` (${o.name ? `${o.name}, ` : ''}ID ${o.username})`);
+
+  function noteOf(auth, a) {
+    const o = ownerOf(auth, a.user);
+    const n = q.noteById.get(int(a.note_id, -1), o.id);
+    if (!n) err(`${o.self ? '' : `${o.username} 의 `}노트 ${a.note_id} 을(를) 찾을 수 없습니다. list_notes${o.self ? '' : `(user="${o.username}")`} 로 번호를 확인하세요.`);
+    return { n, o };
   }
 
   const parts = (n) => { try { return JSON.parse(n.parts); } catch { return []; } };
@@ -146,6 +174,20 @@ export function mcpRoutes(ctx) {
 
   // ---------- 도구 ----------
   const tools = {
+    list_users: {
+      description: '이 커넥터 계정이 다룰 수 있는 계정: 로그인한 계정 자신과, 이 계정을 \'Claude 커넥터 로그인 계정\'으로 지정한 학생들. 각자 정리를 기다리는 노트 수.',
+      inputSchema: { type: 'object', properties: {} },
+      annotations: { title: '계정 목록', readOnlyHint: true },
+      run(auth) {
+        const mine = q.notesOf.all(auth.user.id);
+        const todo = mine.filter((n) => n.status === 'pending' || !!n.request).length;
+        const members = q.membersOf.all(auth.user.id);
+        const lines = [`- ${auth.user.username}${auth.user.name ? ` (${auth.user.name})` : ''} — 로그인한 계정 · 대기 ${todo} / 노트 ${mine.length} · user 비움`];
+        for (const m of members) lines.push(`- ${m.username}${m.name ? ` (${m.name})` : ''} — 관리하는 계정 · 대기 ${m.todo_count} / 노트 ${m.note_count} · user="${m.username}"`);
+        return `${lines.join('\n')}\n\n${members.length ? '학생의 노트는 list_notes(user="ID") 처럼 user 를 넘겨 다룹니다.' : '이 계정을 관리 계정으로 지정한 학생이 없습니다.'}`;
+      },
+    },
+
     list_notes: {
       description: '앱에서 올린 수업 노트 목록. 기본은 정리를 기다리는 노트(아직 정리 안 됨, 또는 다시 정리/문제 추가 요청이 있음). status=done 은 정리된 노트, all 은 전부.',
       inputSchema: {
@@ -154,14 +196,16 @@ export function mcpRoutes(ctx) {
           status: { type: 'string', enum: ['todo', 'done', 'all'], description: '기본 todo' },
           subject: { type: 'string', description: '과목 이름으로 거르기 (선택)' },
           limit: { type: 'integer', description: '최대 개수 (기본 30, 최대 100)' },
+          ...USER_PROP,
         },
       },
       annotations: { title: '노트 목록', readOnlyHint: true },
       run(auth, a) {
+        const o = ownerOf(auth, a.user);
         const status = ['todo', 'done', 'all'].includes(a.status) ? a.status : 'todo';
         const word = text(a.subject, 100).trim().toLowerCase();
         const limit = Math.min(100, Math.max(1, int(a.limit, 30)));
-        let rows = q.notesOf.all(auth.user.id).filter((n) => {
+        let rows = q.notesOf.all(o.id).filter((n) => {
           if (word && !n.subject.toLowerCase().includes(word)) return false;
           if (status === 'todo') return n.status === 'pending' || !!n.request;
           if (status === 'done') return n.status === 'done';
@@ -169,15 +213,20 @@ export function mcpRoutes(ctx) {
         });
         const total = rows.length;
         rows = rows.slice(0, limit);
+        // 자기 노트를 볼 때, 관리하는 학생이 있으면 알려 준다
+        const others = o.self ? q.membersOf.all(auth.user.id) : [];
+        const otherLine = others.length
+          ? `\n\n관리하는 계정 ${others.length}명: ${others.map((m) => `${m.username}(대기 ${m.todo_count})`).join(', ')} — 학생의 노트는 user="ID" 로.`
+          : '';
         if (!rows.length) {
-          return status === 'todo' ? '정리를 기다리는 노트가 없습니다. 앱에서 수업을 마치면(Wi-Fi 연결 시) 노트가 올라옵니다.' : '노트가 없습니다.';
+          return (status === 'todo' ? `${o.self ? '' : `${o.username} 에게 `}정리를 기다리는 노트가 없습니다. 앱에서 수업을 마치면(Wi-Fi 연결 시) 노트가 올라옵니다.` : '노트가 없습니다.') + otherLine;
         }
         const lines = rows.map((n) => {
           const r = requestOf(n);
           const st = n.status === 'pending' ? (n.summary ? '다시 정리 필요 (노트가 바뀜)' : '정리 대기') : `정리됨 (${fmtTime(n.summarized_at)})`;
           return `- ${label(n)} · 이미지 ${n.image_count}장 · ${st}${r ? ` · 요청: ${requestText(r)}` : ''} · 올린 시각 ${fmtTime(n.uploaded_at)}`;
         });
-        return `노트 ${total}개${total > rows.length ? ` (앞의 ${rows.length}개)` : ''}\n${lines.join('\n')}\n\n자료 보기: get_note(note_id)`;
+        return `${o.self ? '' : `${o.username}${who(o)} 의 `}노트 ${total}개${total > rows.length ? ` (앞의 ${rows.length}개)` : ''}\n${lines.join('\n')}\n\n자료 보기: get_note(note_id${ua(o)})${otherLine}`;
       },
     },
 
@@ -189,12 +238,13 @@ export function mcpRoutes(ctx) {
           note_id: { type: 'integer', description: '노트 번호 (list_notes 의 [노트 N])' },
           from: { type: 'integer', description: '몇 번째 이미지부터 (0부터, 기본 0)' },
           max_images: { type: 'integer', description: `이번에 받을 이미지 수 (기본 ${DEFAULT_IMAGES}, 최대 ${MAX_IMAGES})` },
+          ...USER_PROP,
         },
         required: ['note_id'],
       },
       annotations: { title: '노트 자료 보기', readOnlyHint: true },
       run(auth, a) {
-        const n = noteOf(auth, a.note_id);
+        const { n, o } = noteOf(auth, a);
         const { chunks: cs, tail } = chunks(n);
         const from = Math.max(0, int(a.from, 0));
         const max = Math.min(MAX_IMAGES, Math.max(1, int(a.max_images, DEFAULT_IMAGES)));
@@ -206,9 +256,9 @@ export function mcpRoutes(ctx) {
           out.push({
             type: 'text',
             text: [
-              `${label(n)}`,
+              `${label(n)}${who(o)}`,
               `과목: ${n.subject} / 날짜: ${n.date} / 수업 제목(학생 입력): ${n.title}`,
-              `자료: 이미지 ${cs.length}장${cs.length > to ? ` — 이번에 ${from}–${to - 1}번, 나머지는 get_note(note_id=${n.id}, from=${to})` : ''}`,
+              `자료: 이미지 ${cs.length}장${cs.length > to ? ` — 이번에 ${from}–${to - 1}번, 나머지는 get_note(note_id=${n.id}, from=${to}${ua(o)})` : ''}`,
               n.summary ? `이 노트에는 이미 정리가 있습니다 (${fmtTime(n.summarized_at)}). ${n.status === 'pending' ? '그 뒤 노트가 바뀌어 다시 정리가 필요합니다.' : ''}` : '',
               r ? `요청: ${requestText(r)} → get_summary 로 기존 문제를 보고 add_quiz 로 추가하세요.` : '',
               '',
@@ -226,9 +276,9 @@ export function mcpRoutes(ctx) {
         }
         if (to >= cs.length) {
           if (tail.length) out.push({ type: 'text', text: tail.join('\n') });
-          out.push({ type: 'text', text: `— 노트 ${n.id} 자료 끝. 정리를 만들어 save_summary(note_id=${n.id}, …) 로 저장하세요.` });
+          out.push({ type: 'text', text: `— 노트 ${n.id} 자료 끝. 정리를 만들어 save_summary(note_id=${n.id}${ua(o)}, …) 로 저장하세요.` });
         } else {
-          out.push({ type: 'text', text: `— 이어서: get_note(note_id=${n.id}, from=${to})` });
+          out.push({ type: 'text', text: `— 이어서: get_note(note_id=${n.id}, from=${to}${ua(o)})` });
         }
         return out;
       },
@@ -238,24 +288,24 @@ export function mcpRoutes(ctx) {
       description: '노트의 정리를 저장한다 (이미 있으면 바꾼다). 앱이 이 정리를 가져가 "AI 정리" 화면·복습 카드·문제로 보여 준다. 형식은 서버 안내(instructions)를 따른다.',
       inputSchema: {
         type: 'object',
-        properties: { note_id: { type: 'integer', description: '노트 번호' }, ...SUMMARY_PROPS },
+        properties: { note_id: { type: 'integer', description: '노트 번호' }, ...USER_PROP, ...SUMMARY_PROPS },
         required: ['note_id', 'title', 'summary', 'keyPoints', 'flashcards', 'quiz'],
       },
       annotations: { title: '정리 저장', readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       run(auth, a, meta) {
-        const n = noteOf(auth, a.note_id);
+        const { n, o } = noteOf(auth, a);
         const s = normSummary(a);
         q.saveSummary.run(JSON.stringify(s), meta.clientName, Date.now(), n.id);
-        return `노트 ${n.id} (${n.subject}) 의 정리를 저장했습니다: 핵심 ${s.keyPoints.length}개, 용어 ${s.terms.length}개, 복습 카드 ${s.flashcards.length}장, 문제 ${s.quiz.length}개${s.bookNotes.length ? `, 교재 표기 ${s.bookNotes.length}곳` : ''}. 앱이 다음 동기화 때 가져갑니다.`;
+        return `${o.self ? '' : `${o.username} 의 `}노트 ${n.id} (${n.subject}) 의 정리를 저장했습니다: 핵심 ${s.keyPoints.length}개, 용어 ${s.terms.length}개, 복습 카드 ${s.flashcards.length}장, 문제 ${s.quiz.length}개${s.bookNotes.length ? `, 교재 표기 ${s.bookNotes.length}곳` : ''}. 앱이 다음 동기화 때 가져갑니다.`;
       },
     },
 
     get_summary: {
       description: '노트에 저장된 정리(JSON)를 본다. 정리를 고치거나 문제를 더 만들 때 기존 내용을 확인하는 데 쓴다.',
-      inputSchema: { type: 'object', properties: { note_id: { type: 'integer', description: '노트 번호' } }, required: ['note_id'] },
+      inputSchema: { type: 'object', properties: { note_id: { type: 'integer', description: '노트 번호' }, ...USER_PROP }, required: ['note_id'] },
       annotations: { title: '정리 보기', readOnlyHint: true },
       run(auth, a) {
-        const n = noteOf(auth, a.note_id);
+        const { n } = noteOf(auth, a);
         if (!n.summary) return `${label(n)} 은(는) 아직 정리가 없습니다. get_note 로 자료를 보고 save_summary 로 저장하세요.`;
         return `${label(n)} 정리 (${fmtTime(n.summarized_at)}, ${n.summarized_by || 'Claude'}):\n${JSON.stringify(JSON.parse(n.summary), null, 1)}`;
       },
@@ -265,19 +315,19 @@ export function mcpRoutes(ctx) {
       description: '이미 정리된 노트에 문제를 더한다 (기존 문제는 그대로). 앱의 "문제 더 만들기" 요청이 있으면 그 개수·난이도에 맞추고, 기존 문제와 겹치지 않게, 단순 암기보다 이해·적용을 묻는 문제를 섞는다.',
       inputSchema: {
         type: 'object',
-        properties: { note_id: { type: 'integer', description: '노트 번호' }, quiz: arr(quizItem) },
+        properties: { note_id: { type: 'integer', description: '노트 번호' }, ...USER_PROP, quiz: arr(quizItem) },
         required: ['note_id', 'quiz'],
       },
       annotations: { title: '문제 추가', readOnlyHint: false, destructiveHint: false, idempotentHint: false },
       run(auth, a) {
-        const n = noteOf(auth, a.note_id);
+        const { n, o } = noteOf(auth, a);
         if (!n.summary) err('먼저 save_summary 로 정리를 저장하세요.');
         const add = normQuiz(a.quiz);
         if (!add.length) err('추가할 문제가 없습니다.');
         const s = JSON.parse(n.summary);
         s.quiz = [...(s.quiz || []), ...add];
         q.addQuiz.run(JSON.stringify(s), n.id);
-        return `노트 ${n.id} 에 문제 ${add.length}개를 더했습니다 (모두 ${s.quiz.length}개). 앱이 다음 동기화 때 가져갑니다.`;
+        return `${o.self ? '' : `${o.username} 의 `}노트 ${n.id} 에 문제 ${add.length}개를 더했습니다 (모두 ${s.quiz.length}개). 앱이 다음 동기화 때 가져갑니다.`;
       },
     },
   };
@@ -288,7 +338,13 @@ export function mcpRoutes(ctx) {
     summarize_pending: {
       title: '대기 중인 노트 정리',
       description: '스터디노트에서 정리를 기다리는 노트를 모두 정리해 저장합니다.',
-      text: '스터디노트에서 정리를 기다리는 노트를 모두 찾아서, 노트마다 자료를 끝까지 보고 정리해 저장해 줘. 다 하면 어떤 노트를 정리했는지 짧게 알려 줘.',
+      arguments: [{ name: 'user', description: '노트 주인의 스터디노트 ID (비우면 로그인한 계정)', required: false }],
+      text: (args) => {
+        const u = text(args?.user, 64).trim();
+        return u
+          ? `스터디노트에서 사용자 ID '${u}' 의 정리를 기다리는 노트를 모두 찾아서 (도구에 user="${u}" 를 넘겨), 노트마다 자료를 끝까지 보고 정리해 저장해 줘. 다 하면 어떤 노트를 정리했는지 짧게 알려 줘.`
+          : '스터디노트에서 정리를 기다리는 노트를 모두 찾아서, 노트마다 자료를 끝까지 보고 정리해 저장해 줘. 다 하면 어떤 노트를 정리했는지 짧게 알려 줘.';
+      },
     },
   };
 
@@ -322,11 +378,11 @@ export function mcpRoutes(ctx) {
         }
       }
       case 'prompts/list':
-        return reply({ prompts: Object.entries(PROMPTS).map(([name, p]) => ({ name, title: p.title, description: p.description })) });
+        return reply({ prompts: Object.entries(PROMPTS).map(([name, p]) => ({ name, title: p.title, description: p.description, arguments: p.arguments })) });
       case 'prompts/get': {
         const p = PROMPTS[params.name];
         if (!p) return error(-32602, `없는 프롬프트입니다: ${params.name}`);
-        return reply({ description: p.description, messages: [{ role: 'user', content: { type: 'text', text: p.text } }] });
+        return reply({ description: p.description, messages: [{ role: 'user', content: { type: 'text', text: p.text(params.arguments || {}) } }] });
       }
       case 'resources/list': return reply({ resources: [] });
       default:

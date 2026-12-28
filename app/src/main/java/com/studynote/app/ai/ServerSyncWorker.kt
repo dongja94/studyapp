@@ -58,7 +58,20 @@ class ServerSyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker
             return got
         }
 
-        const val WAITING_MESSAGE = "Claude 에서 \"스터디노트에서 대기 중인 노트 정리해 줘\" 라고 요청하세요"
+        /**
+         * Claude 에 보낼 요청 문구. 커넥터 로그인 계정(관리 계정)을 정했으면 내 ID 를 넣어
+         * 그 계정의 Claude 가 MCP 도구에 user=내 ID 를 넘겨 내 노트를 찾게 한다.
+         */
+        fun requestText(s: AppSettings): String = requestText(s.connectorManager, s.serverUsername)
+
+        fun requestText(manager: String, myId: String): String =
+            if (manager.isNotBlank() && myId.isNotBlank())
+                "스터디노트 커넥터에서 사용자 ID '$myId' 의 정리를 기다리는 노트를 모두 정리해 줘."
+            else "스터디노트에서 대기 중인 노트 정리해 줘"
+
+        fun waitingMessage(s: AppSettings): String =
+            if (s.connectorManager.isNotBlank()) "${s.connectorManager} 계정의 Claude 에서 \"${requestText(s)}\" 라고 요청하세요"
+            else "Claude 에서 \"${requestText(s)}\" 라고 요청하세요"
 
         private fun constraints() = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
 

@@ -131,15 +131,59 @@ async function noteDetail(clientId) {
 }
 
 // ---------- Claude 연결 ----------
+// Claude 에 보낼 요청 문구: 관리 계정이 있으면 내 ID 를 넣어 그 계정의 Claude 가 내 노트를 찾게 한다
+const requestText = (manager) => (manager
+  ? `스터디노트 커넥터에서 사용자 ID '${me.username}' 의 정리를 기다리는 노트를 모두 정리해 줘.`
+  : '스터디노트에서 대기 중인 노트 정리해 줘');
+
 async function connectView(box) {
-  const [{ connections }, { tokens }] = await Promise.all([api('GET', '/api/connections'), api('GET', '/api/tokens')]);
+  const [{ connections }, { tokens }, del] = await Promise.all([api('GET', '/api/connections'), api('GET', '/api/tokens'), api('GET', '/api/me/delegation')]);
+
+  // Claude 커넥터 로그인 계정
+  const mgrIn = h('input', { value: del.manager?.username || '', maxlength: 64, placeholder: '비우면 내 계정으로 연결' });
+  const mgrMsg = h('span');
+  const saveMgr = async (name) => {
+    try {
+      const d = name ? await api('PUT', '/api/me/manager', { username: name }) : await api('DELETE', '/api/me/manager');
+      go('connect');
+      return d;
+    } catch (x) { mgrMsg.className = 'error'; mgrMsg.textContent = x.message; }
+  };
+  box.append(h('div', { class: 'card' },
+    h('h2', {}, 'Claude 커넥터 로그인 계정'),
+    h('p', { class: 'muted' }, '비워 두면 Claude 커넥터에 내 계정으로 로그인합니다. 다른 계정(예: 선생님·보호자·Claude 구독이 있는 가족)을 적으면, ',
+      '그 계정으로 로그인한 Claude 에 내 ID 를 알려 주며 요청할 때 그 Claude 가 내 노트를 읽고 정리를 저장할 수 있습니다.'),
+    h('div', { class: 'row' }, h('label', { class: 'field grow' }, '커넥터 로그인 계정 ID', mgrIn),
+      h('button', { class: 'btn primary', onclick: () => saveMgr(mgrIn.value.trim()) }, '저장'),
+      del.manager ? h('button', { class: 'btn', onclick: () => saveMgr('') }, '비우기') : null, mgrMsg),
+    del.manager
+      ? h('p', { class: 'ok' }, `${del.manager.username}${del.manager.name ? ` (${del.manager.name})` : ''} 계정의 Claude 가 내 노트를 정리할 수 있습니다 (${fmt(del.manager.since)} 부터).`)
+      : null,
+    h('p', {}, '내 ID: ', h('b', {}, me.username)),
+    h('p', { class: 'muted' }, 'Claude 에 보낼 요청 문구:'),
+    copyBox(requestText(del.manager))));
+
+  if (del.members.length) {
+    box.append(h('div', { class: 'card' },
+      h('h2', {}, `내 계정을 커넥터 로그인 계정으로 지정한 사람 ${del.members.length}명`),
+      h('p', { class: 'muted' }, '내 계정으로 연결한 Claude 는 이 사람들의 노트를 ID 로 찾아 정리할 수 있습니다 (도구에 user="ID"). 빼면 더는 접근하지 않습니다.'),
+      h('table', {},
+        h('tr', {}, h('th', {}, 'ID'), h('th', {}, '이름'), h('th', {}, '대기 / 노트'), h('th', {}, '지정한 때'), h('th')),
+        del.members.map((m) => h('tr', {}, h('td', {}, m.username), h('td', {}, m.name), h('td', {}, `${m.todoCount} / ${m.noteCount}`), h('td', {}, fmt(m.since)),
+          h('td', {}, h('button', { class: 'btn small danger', onclick: async () => {
+            if (!confirm(`${m.username} 을(를) 목록에서 뺄까요? 내 Claude 가 그 사람의 노트에 더는 접근하지 않습니다.`)) return;
+            await api('DELETE', `/api/me/members/${m.id}`); go('connect');
+          } }, '빼기')))))));
+  }
   box.append(h('div', { class: 'card' },
     h('h2', {}, 'Claude 에 커넥터 등록하기'),
     h('ol', { class: 'steps' },
       h('li', {}, 'claude.ai (또는 Claude 앱) → 설정 → 커넥터 → ', h('b', {}, '커스텀 커넥터 추가')),
       h('li', {}, '이름은 "스터디노트", 주소(URL)에 아래 주소를 넣고 추가'),
-      h('li', {}, h('b', {}, '연결'), ' 을 누르면 이 서버의 로그인·허용 화면이 열립니다. 스터디노트 아이디로 로그인하고 허용'),
-      h('li', {}, '대화에서 커넥터를 켜고 "스터디노트에서 대기 중인 노트 정리해 줘" 라고 요청')),
+      h('li', {}, h('b', {}, '연결'), ' 을 누르면 이 서버의 허용 화면이 열립니다. ',
+        del.manager ? h('b', {}, `커넥터 로그인 계정(${del.manager.username})으로 로그인`) : 'Begent 계정으로 로그인', '하고 허용'),
+      h('li', {}, '대화에서 커넥터를 켜고 위의 요청 문구로 요청')),
+    del.manager ? h('p', { class: 'muted' }, `커넥터 로그인 계정을 정했으므로, 커넥터 등록은 ${del.manager.username} 계정의 Claude 에서 한 번만 하면 됩니다.`) : null,
     copyBox(config.mcpUrl),
     h('p', { class: 'muted' }, 'Claude 가 노트 자료(필기·칠판 사진·교재 표기·녹음 전사)를 읽고 정리를 저장하면, 앱이 Wi-Fi 에서 자동으로 가져가 "AI 정리" 화면에 보여 줍니다. API 키는 필요 없습니다.')));
 

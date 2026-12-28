@@ -69,6 +69,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -126,6 +127,29 @@ private sealed interface Trans {
     data class Error(val message: String) : Trans
 }
 
+/** 교재 화면 가운데 보이는 위치 (노트 페이지에 기록) */
+data class BookSpot(val ebookId: Long, val unit: Int, val anchor: String, val label: String)
+
+/** 기록된 교재 위치로 이동 요청. nonce 가 바뀔 때마다 다시 이동한다 */
+data class BookJump(val ebookId: Long, val unit: Int, val anchor: String, val nonce: Int)
+
+/** 화면 가운데에 걸친 항목 (PDF 처럼 항목이 크면 첫 항목보다 정확하다) */
+private fun LazyListState.centerItem(): Int {
+    val li = layoutInfo
+    val c = (li.viewportStartOffset + li.viewportEndOffset) / 2
+    return li.visibleItemsInfo.firstOrNull { it.offset <= c && it.offset + it.size > c }?.index ?: firstVisibleItemIndex
+}
+
+/** 보이는 위치가 바뀌면 알린다 (0.5초 머문 곳만) */
+@Composable
+private fun ReportSpot(bookId: Long, state: LazyListState, onSpot: (BookSpot?) -> Unit, spot: (Int) -> BookSpot?) {
+    val cb by rememberUpdatedState(onSpot)
+    val mk by rememberUpdatedState(spot)
+    LaunchedEffect(bookId) {
+        snapshotFlow { state.centerItem() }.collectLatest { i -> delay(500); cb(mk(i)) }
+    }
+}
+
 /** 노트에서 펜 표기에 쓰는 지금 도구 (필기 도구 줄과 같은 펜·색·굵기) */
 data class NotePen(val tool: Tool, val argb: Int, val width: Float, val penOnly: Boolean)
 
@@ -144,6 +168,8 @@ fun EbookPane(
     onCycleWidth: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    onSpot: (BookSpot?) -> Unit = {},
+    jump: BookJump? = null,
 ) {
     val ctx = LocalContext.current
     val dao = remember { AppDatabase.get(ctx).ebooks() }
@@ -153,6 +179,14 @@ fun EbookPane(
     var markOn by remember { mutableStateOf(prefs.getBoolean("markOn", true)) }
     val list = books
     val book = list?.firstOrNull { it.id == selectedId } ?: list?.firstOrNull()
+    // 기록된 위치가 다른 교재면 그 교재로 바꾼다
+    LaunchedEffect(jump?.nonce) {
+        jump?.let { j -> if (j.ebookId != selectedId) { selectedId = j.ebookId; prefs.edit().putLong("last_$subject", j.ebookId).apply() } }
+    }
+    val spotCb by rememberUpdatedState(onSpot)
+    DisposableEffect(Unit) { onDispose { spotCb(null) } }
+    LaunchedEffect(list == null, book == null) { if (list != null && book == null) spotCb(null) }
+    val bookJump = jump?.takeIf { it.ebookId == book?.id }
 
     val header: @Composable (@Composable RowScope.() -> Unit) -> Unit = { extra ->
         PaneHeader(
@@ -186,8 +220,8 @@ fun EbookPane(
                             width = if (pen.tool == Tool.HIGHLIGHTER) pen.width * hlFactor else pen.width,
                         )
                     }
-                    if (book.format == EbookFormat.PDF) PdfPane(book, sessionId, markPen(4f), header)
-                    else EpubPane(book, subject, sessionId, markPen(8f), onQuote, header)
+                    if (book.format == EbookFormat.PDF) PdfPane(book, sessionId, markPen(4f), header, onSpot, bookJump)
+                    else EpubPane(book, subject, sessionId, markPen(8f), onQuote, header, onSpot, bookJump)
                 }
             }
         }
@@ -272,6 +306,8 @@ private fun EpubPane(
     pen: MarkPen,
     onQuote: (String) -> Unit,
     header: @Composable (@Composable RowScope.() -> Unit) -> Unit,
+    onSpot: (BookSpot?) -> Unit,
+    jump: BookJump?,
 ) {
     val ctx = LocalContext.current
     val result by produceState<Result<EpubContent>?>(null, book.id) {
@@ -290,7 +326,7 @@ private fun EpubPane(
                 color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp),
             )
         }
-        else -> EpubBody(book, content, subject, sessionId, pen, onQuote, header)
+        else -> EpubBody(book, content, subject, sessionId, pen, onQuote, header, onSpot, jump)
     }
 }
 
@@ -303,6 +339,8 @@ private fun EpubBody(
     pen: MarkPen,
     onQuote: (String) -> Unit,
     header: @Composable (@Composable RowScope.() -> Unit) -> Unit,
+    onSpot: (BookSpot?) -> Unit,
+    jump: BookJump?,
 ) {
     val ctx = LocalContext.current
     val density = LocalDensity.current
@@ -316,6 +354,12 @@ private fun EpubBody(
     LaunchedEffect(book.id) { marks.load { u, a -> blocks.resolve(u, a) } }
     val listState = rememberLazyListState(book.lastPosition.coerceIn(0, blocks.size - 1), book.lastOffset)
     SavePosition(book.id, listState)
+    ReportSpot(book.id, listState, onSpot) { i ->
+        val ch = content.chapters.lastOrNull { it.startIndex <= i }?.title?.takeIf { it.isNotBlank() }
+        val pct = if (blocks.size <= 1) 100 else i * 100 / (blocks.size - 1)
+        BookSpot(book.id, i, blocks[i].anchor(), listOfNotNull(ch?.take(30), "$pct%").joinToString(" · "))
+    }
+    LaunchedEffect(jump?.nonce) { jump?.let { listState.scrollToItem(blocks.resolve(it.unit, it.anchor)) } }
 
     var translateAll by remember { mutableStateOf(false) }
     val opened = remember { mutableStateMapOf<Int, Boolean>() }
@@ -583,7 +627,10 @@ private class PdfDoc(file: File) {
 }
 
 @Composable
-private fun PdfPane(book: Ebook, sessionId: Long, pen: MarkPen, header: @Composable (@Composable RowScope.() -> Unit) -> Unit) {
+private fun PdfPane(
+    book: Ebook, sessionId: Long, pen: MarkPen, header: @Composable (@Composable RowScope.() -> Unit) -> Unit,
+    onSpot: (BookSpot?) -> Unit, jump: BookJump?,
+) {
     val ctx = LocalContext.current
     val dao = remember { AppDatabase.get(ctx).ebooks() }
     val doc = remember(book.id) { runCatching { PdfDoc(File(book.path)) }.getOrNull() }
@@ -593,6 +640,8 @@ private fun PdfPane(book: Ebook, sessionId: Long, pen: MarkPen, header: @Composa
     LaunchedEffect(book.id) { marks.load { u, _ -> u } }
     val listState = rememberLazyListState(book.lastPosition.coerceIn(0, (pages - 1).coerceAtLeast(0)), book.lastOffset)
     SavePosition(book.id, listState)
+    ReportSpot(book.id, listState, onSpot) { i -> if (i < pages) BookSpot(book.id, i, "", "${i + 1}쪽") else null }
+    LaunchedEffect(jump?.nonce) { jump?.let { if (pages > 0) listState.scrollToItem(it.unit.coerceIn(0, pages - 1)) } }
     var menuAt by remember { mutableStateOf<Int?>(null) }
 
     header {

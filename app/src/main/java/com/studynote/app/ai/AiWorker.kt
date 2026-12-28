@@ -17,6 +17,7 @@ import com.anthropic.errors.BadRequestException
 import com.anthropic.errors.PermissionDeniedException
 import com.anthropic.errors.UnauthorizedException
 import com.studynote.app.R
+import com.studynote.app.data.describeBookRefs
 import com.studynote.app.data.AiStatus
 import com.studynote.app.data.AppDatabase
 import com.studynote.app.note.InkCodec
@@ -113,6 +114,8 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
             "과목: ${session.subject}\n날짜: ${LocalDate.ofEpochDay(session.dateEpochDay)}\n수업 제목(학생 입력): ${session.title}"
         )
         val pages = db.pages().forSession(sessionId)
+        val bookRefs = db.ebooks().refs(sessionId)
+        val bookTitles = bookRefs.map { it.ebookId }.distinct().mapNotNull { id -> db.ebooks().get(id)?.let { id to it.title } }.toMap()
         var imageCount = 0
         withContext(Dispatchers.Default) {
             pages.forEachIndexed { i, p ->
@@ -124,6 +127,9 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
                 else "녹음 없이 작성"
                 inputs += LectureInput.Text(buildString {
                     append("[필기 ${i + 1}페이지] $range")
+                    describeBookRefs(bookRefs.filter { it.pageId == p.id }, bookTitles).takeIf { it.isNotEmpty() }?.let {
+                        append("\n이 페이지를 쓰는 동안 펼쳐 보던 교재 위치: ${it.joinToString(" / ")}")
+                    }
                     if (typed.isNotEmpty()) {
                         append("\n이 페이지에 키보드로 입력한 텍스트(정확한 원문):\n<typed>\n$typed\n</typed>")
                         if (strokes.isNotEmpty()) append("\n아래 이미지는 이 텍스트 위에 학생이 펜으로 첨삭·메모한 모습입니다. 밑줄·동그라미·화살표·추가 메모 등 펜 첨삭이 가리키는 부분을 강조점으로 반영하세요.")
@@ -166,7 +172,7 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
                 // 같은 내용을 다시 올렸고 정리도 이미 받았다
                 db.sessions().setAiStatus(sessionId, AiStatus.DONE)
             } else {
-                db.sessions().setAiStatus(sessionId, AiStatus.WAITING, ServerSyncWorker.WAITING_MESSAGE)
+                db.sessions().setAiStatus(sessionId, AiStatus.WAITING, null)   // 안내 문구는 화면이 설정(커넥터 로그인 계정)에 맞춰 만든다
                 ServerSyncWorker.syncNow(applicationContext)
             }
             ServerSyncWorker.schedulePeriodic(applicationContext)

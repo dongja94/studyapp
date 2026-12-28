@@ -19,6 +19,7 @@ private val colors = lightColorScheme(
 @Composable
 fun StudyNoteApp() {
     MaterialTheme(colorScheme = colors) {
+        StoreUpdateCheck()   // 스토어에 더 높은 버전이 있으면 알림
         val nav = rememberNavController()
         NavHost(nav, startDestination = "home") {
             composable("home") {

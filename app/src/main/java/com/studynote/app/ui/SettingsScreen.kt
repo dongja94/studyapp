@@ -163,12 +163,40 @@ private fun ConnectorSettings(settings: AppSettings) {
         }
     }
     val mcpUrl = "${server.trim().trimEnd('/')}/mcp"
+    // Claude 커넥터 로그인 계정 (관리 계정)
+    var manager by remember { mutableStateOf(settings.connectorManager) }
+    var managerInput by remember { mutableStateOf(settings.connectorManager) }
+    var myId by remember { mutableStateOf(settings.serverUsername) }
+    var members by remember { mutableStateOf<List<String>>(emptyList()) }
+    var delMsg by remember { mutableStateOf<String?>(null) }
+    var delBusy by remember { mutableStateOf(false) }
+    fun applyDelegation(d: StudyServer.Delegation) {
+        manager = d.manager.orEmpty(); managerInput = manager; myId = d.username; members = d.members
+    }
+    LaunchedEffect(loggedIn) {
+        if (loggedIn) runCatching { StudyServer(settings).delegation() }.onSuccess { applyDelegation(it) }
+    }
+    fun saveManager(name: String) {
+        delBusy = true; delMsg = null
+        scope.launch {
+            runCatching { StudyServer(settings).setManager(name) }
+                .onSuccess { applyDelegation(it); Toast.makeText(ctx, if (name.isBlank()) "내 계정으로 연결합니다" else "저장했습니다", Toast.LENGTH_SHORT).show() }
+                .onFailure { delMsg = it.message ?: "저장하지 못했습니다" }
+            delBusy = false
+        }
+    }
+    val request = ServerSyncWorker.requestText(manager, myId)
 
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("스터디노트 서버", style = MaterialTheme.typography.titleMedium)
             if (loggedIn) {
                 Text("${settings.serverUser} 님 (Begent 계정)으로 로그인됨 · ${settings.serverUrl}")
+                if (myId.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("내 ID: ", style = MaterialTheme.typography.bodyMedium)
+                    Text(myId, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(myId)); Toast.makeText(ctx, "복사했습니다", Toast.LENGTH_SHORT).show() }) { Text("복사") }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { ServerSyncWorker.syncNow(ctx); Toast.makeText(ctx, "서버의 정리를 확인합니다", Toast.LENGTH_SHORT).show() }) { Text("지금 정리 가져오기") }
                     TextButton(onClick = { SsoLogin.openAccount(ctx) }) { Text("Begent 계정 관리") }
@@ -188,12 +216,45 @@ private fun ConnectorSettings(settings: AppSettings) {
                     Text("Begent 계정으로 로그인")
                 }
             }
+            if (loggedIn) {
+                HorizontalDivider()
+                Text("Claude 커넥터 로그인 계정", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "비워 두면 Claude 커넥터에 내 계정으로 로그인합니다. 다른 계정(선생님·보호자·Claude 구독이 있는 가족 등)의 ID 를 적으면, " +
+                        "그 계정으로 로그인한 Claude 에 내 ID 를 알려 주며 요청할 때 그 Claude 가 내 노트를 읽고 정리를 저장합니다.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        managerInput, { managerInput = it.trim() }, label = { Text("커넥터 로그인 계정 ID (선택)") },
+                        placeholder = { Text("비우면 내 계정") }, singleLine = true, modifier = Modifier.weight(1f),
+                    )
+                    Button(enabled = !delBusy && managerInput != manager, onClick = { saveManager(managerInput) }) { Text("저장") }
+                    if (manager.isNotBlank()) TextButton(enabled = !delBusy, onClick = { saveManager("") }) { Text("비우기") }
+                }
+                delMsg?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                if (manager.isNotBlank()) Text(
+                    "$manager 계정의 Claude 가 내 노트를 정리합니다. 커넥터 등록은 그 계정에서 한 번만 하면 됩니다.",
+                    color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.bodySmall,
+                )
+                if (members.isNotEmpty()) Text(
+                    "내 계정을 커넥터 로그인 계정으로 정한 사람: ${members.joinToString(", ")}\n" +
+                        "내 Claude 에서 \"사용자 ID 'kim' 의 노트 정리해 줘\" 처럼 ID 를 알려 주면 그 사람의 노트를 정리합니다.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text("Claude 에 보낼 요청 문구", style = MaterialTheme.typography.labelLarge)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(request, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(request)); Toast.makeText(ctx, "복사했습니다", Toast.LENGTH_SHORT).show() }) { Text("복사") }
+                }
+            }
             HorizontalDivider()
-            Text("Claude 에 커넥터 등록 (처음 한 번)", style = MaterialTheme.typography.titleSmall)
+            Text(if (manager.isNotBlank()) "Claude 에 커넥터 등록 ($manager 계정에서 처음 한 번)" else "Claude 에 커넥터 등록 (처음 한 번)", style = MaterialTheme.typography.titleSmall)
             Text(
                 "1. claude.ai → 설정 → 커넥터 → 커스텀 커넥터 추가\n" +
-                    "2. 이름 \"스터디노트\", 주소에 아래 URL 을 넣고 추가 → 연결 → Begent 계정으로 로그인·허용\n" +
-                    "3. 수업을 마치면 노트가 Wi-Fi 에서 서버로 올라갑니다. Claude 에서 \"스터디노트에서 대기 중인 노트 정리해 줘\" 라고 하면\n" +
+                    "2. 이름 \"스터디노트\", 주소에 아래 URL 을 넣고 추가 → 연결 → " +
+                    (if (manager.isNotBlank()) "$manager 의 Begent 계정으로 로그인·허용\n" else "Begent 계정으로 로그인·허용\n") +
+                    "3. 수업을 마치면 노트가 Wi-Fi 에서 서버로 올라갑니다. Claude 에 위의 요청 문구로 요청하면\n" +
                     "   Claude 가 정리를 저장하고, 앱이 자동으로 가져와 AI 정리 화면에 보여 줍니다.",
                 style = MaterialTheme.typography.bodySmall,
             )
