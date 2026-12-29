@@ -1,6 +1,11 @@
 package com.studynote.app.ui
 
 import android.content.Context
+import com.studynote.app.ebook.MarkReflow
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.rememberTextMeasurer
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
@@ -43,6 +48,7 @@ import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.TextDecrease
 import androidx.compose.material.icons.filled.TextIncrease
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -177,6 +183,8 @@ fun EbookPane(
     val books by remember(subject) { dao.observeForSubject(subject) }.collectAsState(null)
     var selectedId by remember(subject) { mutableLongStateOf(prefs.getLong("last_$subject", -1L)) }
     var markOn by remember { mutableStateOf(prefs.getBoolean("markOn", true)) }
+    // 손가락 표기: 'S펜으로만 필기'를 끈 경우에만 쓰고, 기본은 꺼짐(손가락 = 스크롤). 켜면 손가락으로 그리고 스크롤은 안 된다
+    var fingerMark by remember { mutableStateOf(prefs.getBoolean("fingerMark", false)) }
     val list = books
     val book = list?.firstOrNull { it.id == selectedId } ?: list?.firstOrNull()
     // 기록된 위치가 다른 교재면 그 교재로 바꾼다
@@ -194,6 +202,14 @@ fun EbookPane(
             onSelect = { selectedId = it.id; prefs.edit().putLong("last_$subject", it.id).apply() },
             markOn = markOn,
             onMarkOn = { markOn = it; prefs.edit().putBoolean("markOn", it).apply() },
+            fingerMark = if (pen.penOnly) null else fingerMark,
+            onFingerMark = {
+                fingerMark = it; prefs.edit().putBoolean("fingerMark", it).apply()
+                Toast.makeText(
+                    ctx, if (it) "손가락으로 교재에 표기합니다. 스크롤하려면 다시 끄세요" else "손가락으로 스크롤합니다 (S펜은 계속 표기)",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            },
             extra = extra, onManage = onManage, onCycleWidth = onCycleWidth, onClose = onClose,
         )
     }
@@ -216,7 +232,7 @@ fun EbookPane(
                 else -> key(book.id) {
                     val markPen = { hlFactor: Float ->
                         MarkPen(
-                            enabled = markOn, fingerDraws = !pen.penOnly, tool = pen.tool, color = pen.argb,
+                            enabled = markOn, fingerDraws = !pen.penOnly && fingerMark, tool = pen.tool, color = pen.argb,
                             width = if (pen.tool == Tool.HIGHLIGHTER) pen.width * hlFactor else pen.width,
                         )
                     }
@@ -234,6 +250,9 @@ private fun PaneHeader(
     books: List<Ebook>,
     onSelect: (Ebook) -> Unit,
     markOn: Boolean,
+    /** null = 손가락 표기 버튼 숨김 ('S펜으로만 필기' 켜짐) */
+    fingerMark: Boolean?,
+    onFingerMark: (Boolean) -> Unit,
     onMarkOn: (Boolean) -> Unit,
     extra: @Composable RowScope.() -> Unit,
     onManage: () -> Unit,
@@ -267,6 +286,9 @@ private fun PaneHeader(
         }
         Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
             extra()
+            if (book != null && fingerMark != null && markOn) FilledTonalIconToggleButton(checked = fingerMark, onCheckedChange = onFingerMark) {
+                Icon(Icons.Default.TouchApp, if (fingerMark) "손가락 표기 켜짐 (스크롤 안 됨)" else "손가락 표기 꺼짐 (손가락 = 스크롤)")
+            }
             if (book != null) FilledTonalIconToggleButton(checked = markOn, onCheckedChange = onMarkOn) {
                 Icon(Icons.Default.Draw, if (markOn) "S펜 표기 켜짐" else "S펜 표기 꺼짐")
             }
@@ -382,12 +404,36 @@ private fun EpubBody(
 
     // 글자 크기 = 문단 폭 × fontScale (폭에 비례해야 화면 크기가 바뀌어도 줄바꿈과 표기 위치가 그대로)
     val denom = (1f / book.fontScale).roundToInt()
+    val widthRef = remember { floatArrayOf(0f) }            // 지금 문단 폭(px). 표기 옮기기에 쓴다
+    val measurer = rememberTextMeasurer(cacheSize = 0)
+    var reflowing by remember { mutableStateOf(false) }
     fun changeFont(newDenom: Int) {
-        if (!marks.isEmpty) {
-            Toast.makeText(ctx, "교재에 표기가 있으면 글자 크기를 바꿀 수 없습니다 (표기 위치가 어긋나므로)", Toast.LENGTH_LONG).show()
-            return
+        val oldScale = book.fontScale
+        val newScale = 1f / newDenom.coerceIn(18, 48)
+        if (newScale == oldScale || reflowing) return
+        val w = widthRef[0]
+        scope.launch {
+            // 표기가 있는 문단은 옛 글자 배치에서 새 글자 배치로 표기를 옮긴다 (그림 표기는 글자 크기와 무관)
+            if (!marks.isEmpty && w > 0f) {
+                reflowing = true
+                val todo = marks.strokes.toMap().filterValues { it.isNotEmpty() }
+                val moved = withContext(Dispatchers.Default) {
+                    todo.mapNotNull { (unit, list) ->
+                        val b = blocks.getOrNull(unit) ?: return@mapNotNull null
+                        val text = (b as? Block.Para)?.text ?: (b as? Block.Heading)?.text ?: return@mapNotNull null
+                        val c = Constraints(minWidth = w.toInt(), maxWidth = w.toInt())
+                        fun layout(scale: Float) = measurer.measure(
+                            AnnotatedString(text), bookTextStyle(b, with(density) { (w * scale).toSp() }), constraints = c,
+                        )
+                        runCatching { unit to MarkReflow.reflow(list, layout(oldScale), layout(newScale), w, newScale / oldScale) }.getOrNull()
+                    }
+                }
+                moved.forEach { (unit, list) -> marks.set(unit, blocks[unit].anchor(), list, record = false) }
+                marks.flushNow()
+                reflowing = false
+            }
+            dao.update(book.copy(fontScale = newScale))
         }
-        scope.launch { dao.update(book.copy(fontScale = 1f / newDenom.coerceIn(18, 48))) }
     }
 
     header {
@@ -415,21 +461,17 @@ private fun EpubBody(
         if (original) FilledTonalIconToggleButton(checked = translateAll, onCheckedChange = { translateAll = it }) {
             Icon(Icons.Default.Translate, if (translateAll) "모든 문단 해석 숨기기" else "모든 문단 해석 보기")
         }
-        IconButton(onClick = { changeFont(denom + 3) }) { Icon(Icons.Default.TextDecrease, "글자 작게") }
-        IconButton(onClick = { changeFont(denom - 3) }) { Icon(Icons.Default.TextIncrease, "글자 크게") }
+        if (reflowing) CircularProgressIndicator(Modifier.padding(horizontal = 8.dp).size(18.dp), strokeWidth = 2.dp)
+        IconButton(enabled = !reflowing, onClick = { changeFont(denom + 3) }) { Icon(Icons.Default.TextDecrease, "글자 작게") }
+        IconButton(enabled = !reflowing, onClick = { changeFont(denom - 3) }) { Icon(Icons.Default.TextIncrease, "글자 크게") }
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val padH = 18.dp
         val blockWidthPx = with(density) { (maxWidth - padH * 2).toPx() }.coerceAtLeast(100f)
+        widthRef[0] = blockWidthPx
         val fontSp = with(density) { (blockWidthPx * book.fontScale).toSp() }
-        val body = TextStyle(
-            fontSize = fontSp, lineHeight = fontSp * 1.6f, fontFamily = FontFamily.Serif, color = Color(0xFF1F1F1F),
-        )
-        fun styleFor(b: Block): TextStyle = if (b is Block.Heading) {
-            val s = when (b.level) { 1 -> 1.45f; 2 -> 1.3f; 3 -> 1.18f; else -> 1.08f }
-            body.copy(fontSize = fontSp * s, lineHeight = fontSp * s * 1.3f, fontWeight = FontWeight.Bold)
-        } else body
+        fun styleFor(b: Block): TextStyle = bookTextStyle(b, fontSp)
         val paraGapPx = blockWidthPx * book.fontScale * 0.8f
         val paraGap = with(density) { paraGapPx.toDp() }
 
@@ -545,6 +587,14 @@ private fun EpubBody(
             onDismiss = { wordsFor = null },
         )
     }
+}
+
+/** 교재 문단·제목 글자 모양. 표기 옮기기(MarkReflow)도 같은 모양으로 재야 하므로 한곳에 둔다 */
+private fun bookTextStyle(b: Block, fontSp: TextUnit): TextStyle {
+    val body = TextStyle(fontSize = fontSp, lineHeight = fontSp * 1.6f, fontFamily = FontFamily.Serif, color = Color(0xFF1F1F1F))
+    if (b !is Block.Heading) return body
+    val s = when (b.level) { 1 -> 1.45f; 2 -> 1.3f; 3 -> 1.18f; else -> 1.08f }
+    return body.copy(fontSize = fontSp * s, lineHeight = fontSp * s * 1.3f, fontWeight = FontWeight.Bold)
 }
 
 /** 단어 목록에서 고른 단어가 들어 있는 문장 */

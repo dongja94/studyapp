@@ -21,6 +21,8 @@ class EbookMarks(private val ebookId: Long, private val sessionId: Long, private
     val strokes = mutableStateMapOf<Int, List<Stroke>>()
     private val anchors = HashMap<Int, String>()
     private val pending = LinkedHashMap<Int, List<Stroke>>()
+    /** 수업 기록 없이 저장할 블록 (글자 크기 변경으로 옮기기만 한 표기는 이번 수업에서 표기한 것이 아니다) */
+    private val quiet = HashSet<Int>()
     private val lock = Mutex()
     private var scheduled = false
 
@@ -46,11 +48,14 @@ class EbookMarks(private val ebookId: Long, private val sessionId: Long, private
         }
     }
 
-    fun set(unit: Int, anchor: String, list: List<Stroke>) {
+    fun set(unit: Int, anchor: String, list: List<Stroke>, record: Boolean = true) {
         strokes[unit] = list
         anchors[unit] = anchor
         synchronized(pending) {
+            // 아직 저장 안 된 진짜 표기가 있으면 그 기록은 살린다
+            val pendingReal = pending.containsKey(unit) && unit !in quiet
             pending[unit] = list
+            if (record) quiet.remove(unit) else if (!pendingReal) quiet.add(unit)
             if (scheduled) return
             scheduled = true
         }
@@ -60,16 +65,21 @@ class EbookMarks(private val ebookId: Long, private val sessionId: Long, private
         }
     }
 
+    /** 모아 둔 표기를 지금 저장 (글자 크기를 바꾸기 전에, 옮긴 표기가 먼저 저장되게) */
+    suspend fun flushNow() = flush()
+
     private suspend fun flush() = lock.withLock {
+        val skip = HashSet<Int>()
         val batch = synchronized(pending) {
             scheduled = false
+            skip.addAll(quiet); quiet.clear()
             LinkedHashMap(pending).also { pending.clear() }
         }
         batch.forEach { (unit, list) ->
             if (list.isEmpty()) dao.deleteMark(ebookId, unit)
             else {
                 dao.putMark(EbookMark(ebookId, unit, anchors[unit].orEmpty(), InkCodec.encode(list)))
-                if (sessionId > 0) dao.markedIn(EbookMarkSession(ebookId, unit, sessionId))
+                if (sessionId > 0 && unit !in skip) dao.markedIn(EbookMarkSession(ebookId, unit, sessionId))
             }
         }
     }

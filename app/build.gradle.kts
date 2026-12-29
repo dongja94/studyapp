@@ -13,8 +13,9 @@ android {
         applicationId = "com.studynote.app"
         minSdk = 29          // Galaxy Tab S6 Lite 이상 (Android 10+)
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 5
+        versionName = "1.3.1"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // 갤럭시 탭은 ARM 기기이므로 x86 네이티브 라이브러리 제외 (APK 용량 절감)
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
@@ -60,6 +61,8 @@ ksp {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
     val composeBom = platform("androidx.compose:compose-bom:2025.06.01")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
