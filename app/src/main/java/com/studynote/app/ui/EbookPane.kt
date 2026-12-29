@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.TextDecrease
 import androidx.compose.material.icons.filled.TextIncrease
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.QuestionAnswer
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -236,7 +237,7 @@ fun EbookPane(
                             width = if (pen.tool == Tool.HIGHLIGHTER) pen.width * hlFactor else pen.width,
                         )
                     }
-                    if (book.format == EbookFormat.PDF) PdfPane(book, sessionId, markPen(4f), header, onSpot, bookJump)
+                    if (book.format == EbookFormat.PDF) PdfPane(book, sessionId, markPen(4f), header, onSpot, bookJump, onQuote)
                     else EpubPane(book, subject, sessionId, markPen(8f), onQuote, header, onSpot, bookJump)
                 }
             }
@@ -387,6 +388,30 @@ private fun EpubBody(
     val opened = remember { mutableStateMapOf<Int, Boolean>() }
     val translations = remember { mutableStateMapOf<Int, Trans>() }
     var menuAt by remember { mutableStateOf<Int?>(null) }
+    var asking by remember { mutableStateOf<AskContext?>(null) }
+    val textOf = { k: Int -> when (val b = blocks.getOrNull(k)) { is Block.Para -> b.text; is Block.Heading -> b.text; else -> "" } }
+    /** [i] 문단에 대해 묻기. null 이면 지금 화면에 보이는 부분 */
+    fun ask(i: Int?) {
+        val center = i ?: listState.centerItem()
+        val chapter = content.chapters.lastOrNull { it.startIndex <= center }?.title.orEmpty()
+        val pct = if (blocks.size <= 1) 100 else center * 100 / (blocks.size - 1)
+        val where = listOf(chapter.take(40), "$pct%").filter { it.isNotBlank() }.joinToString(" · ")
+        fun join(r: IntRange) = r.filter { it in blocks.indices }.map(textOf).filter { it.isNotBlank() }.joinToString("\n\n")
+        scope.launch {
+            val img = (blocks.getOrNull(center) as? Block.Image)?.let { withContext(Dispatchers.IO) { decodeScaled(it.path, 1400) } }
+            asking = if (i != null) AskContext(
+                book.title, book.author, where, passage = textOf(i), before = join(i - 3 until i).takeLast(3000),
+                after = join(i + 1..i + 2).take(2000), image = img, original = original, focused = true,
+            ) else {
+                val vis = listState.layoutInfo.visibleItemsInfo.map { it.index }
+                val r = (vis.minOrNull() ?: center)..(vis.maxOrNull() ?: center)
+                AskContext(
+                    book.title, book.author, where, passage = join(r).take(6000), before = join(r.first - 2 until r.first).takeLast(2000),
+                    after = join(r.last + 1..r.last + 1).take(1500), image = img, original = original, focused = false,
+                )
+            }
+        }
+    }
     var wordsFor by remember { mutableStateOf<Int?>(null) }
     var word by remember { mutableStateOf<Triple<Int, IntRange, String>?>(null) } // 블록, 범위, 문장
     var lookup by remember { mutableStateOf<Pair<String, String>?>(null) }        // 단어, 문장
@@ -458,6 +483,7 @@ private fun EpubBody(
                 }
             }
         }
+        IconButton(onClick = { ask(null) }) { Icon(Icons.Default.QuestionAnswer, "지금 보는 부분에 대해 AI에게 질문") }
         if (original) FilledTonalIconToggleButton(checked = translateAll, onCheckedChange = { translateAll = it }) {
             Icon(Icons.Default.Translate, if (translateAll) "모든 문단 해석 숨기기" else "모든 문단 해석 보기")
         }
@@ -484,9 +510,18 @@ private fun EpubBody(
                 val strokes = marks.strokes[i].orEmpty()
                 val onStrokes = { l: List<com.studynote.app.note.Stroke> -> marks.set(i, block.anchor(), l) }
                 when (block) {
-                    is Block.Image -> BookImage(
-                        block.path, Modifier.padding(vertical = paraGap / 2),
-                    ) { m -> m.markable(strokes, pen, onStrokes, onLongPress = { menuAt = i }) }
+                    is Block.Image -> Box {
+                        BookImage(
+                            block.path, Modifier.padding(vertical = paraGap / 2),
+                        ) { m -> m.markable(strokes, pen, onStrokes, onLongPress = { menuAt = i }) }
+                        DropdownMenu(expanded = menuAt == i, onDismissRequest = { menuAt = null }) {
+                            DropdownMenuItem(text = { Text("이 그림에 대해 AI에게 질문") }, onClick = { menuAt = null; ask(i) })
+                            if (strokes.isNotEmpty()) DropdownMenuItem(
+                                text = { Text("이 그림 표기 지우기", color = MaterialTheme.colorScheme.error) },
+                                onClick = { menuAt = null; marks.set(i, block.anchor(), emptyList()) },
+                            )
+                        }
+                    }
                     is Block.Para, is Block.Heading -> {
                         val text = if (block is Block.Para) block.text else (block as Block.Heading).text
                         Column(Modifier.padding(top = if (block is Block.Heading) paraGap else 0.dp, bottom = paraGap)) {
@@ -525,6 +560,7 @@ private fun EpubBody(
                                         onClick = { menuAt = null; if (opened[i] == true) opened.remove(i) else opened[i] = true },
                                     )
                                     if (original) DropdownMenuItem(text = { Text("이 문단의 단어 보기") }, onClick = { menuAt = null; wordsFor = i })
+                                    DropdownMenuItem(text = { Text("AI에게 질문") }, onClick = { menuAt = null; ask(i) })
                                     DropdownMenuItem(text = { Text("노트에 옮겨 쓰기") }, onClick = { menuAt = null; onQuote(text) })
                                     (translations[i] as? Trans.Done)?.let { t ->
                                         DropdownMenuItem(text = { Text("해석을 노트에 옮겨 쓰기") }, onClick = { menuAt = null; onQuote(t.text) })
@@ -579,6 +615,7 @@ private fun EpubBody(
             onDismiss = { lookup = null; word = null; speaker.stop() },
         )
     }
+    asking?.let { a -> BookAskSheet(a, onQuote = onQuote, onDismiss = { asking = null }) }
     wordsFor?.let { i ->
         val text = (blocks.getOrNull(i) as? Block.Para)?.text ?: (blocks.getOrNull(i) as? Block.Heading)?.text.orEmpty()
         ParagraphWordsSheet(
@@ -679,7 +716,7 @@ private class PdfDoc(file: File) {
 @Composable
 private fun PdfPane(
     book: Ebook, sessionId: Long, pen: MarkPen, header: @Composable (@Composable RowScope.() -> Unit) -> Unit,
-    onSpot: (BookSpot?) -> Unit, jump: BookJump?,
+    onSpot: (BookSpot?) -> Unit, jump: BookJump?, onQuote: (String) -> Unit,
 ) {
     val ctx = LocalContext.current
     val dao = remember { AppDatabase.get(ctx).ebooks() }
@@ -693,8 +730,20 @@ private fun PdfPane(
     ReportSpot(book.id, listState, onSpot) { i -> if (i < pages) BookSpot(book.id, i, "", "${i + 1}쪽") else null }
     LaunchedEffect(jump?.nonce) { jump?.let { if (pages > 0) listState.scrollToItem(it.unit.coerceIn(0, pages - 1)) } }
     var menuAt by remember { mutableStateOf<Int?>(null) }
+    var asking by remember { mutableStateOf<AskContext?>(null) }
+    val askScope = rememberCoroutineScope()
+    /** [page] 쪽 그림을 보내 묻는다 (PDF 는 글자를 꺼내지 않으므로 그림으로) */
+    fun ask(page: Int) {
+        val d = doc ?: return
+        askScope.launch {
+            val img = runCatching { d.render(page, 1400) }.getOrNull()
+            if (img == null) { Toast.makeText(ctx, "이 쪽을 그리지 못했습니다", Toast.LENGTH_SHORT).show(); return@launch }
+            asking = AskContext(book.title, book.author, "${page + 1}쪽", passage = "", image = img, focused = false)
+        }
+    }
 
     header {
+        if (pages > 0) IconButton(onClick = { ask(listState.centerItem()) }) { Icon(Icons.Default.QuestionAnswer, "지금 보는 쪽에 대해 AI에게 질문") }
         if (pages > 0) Text(
             "${listState.firstVisibleItemIndex + 1} / $pages", style = MaterialTheme.typography.labelMedium,
             modifier = Modifier.padding(horizontal = 8.dp),
@@ -704,6 +753,7 @@ private fun PdfPane(
         Text("PDF 를 열 수 없습니다", color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp))
         return
     }
+    asking?.let { a -> BookAskSheet(a, onQuote = onQuote, onDismiss = { asking = null }) }
     BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xFFE6E6E6))) {
         val pad = 8.dp
         val widthPx = with(LocalDensity.current) { (maxWidth - pad * 2).toPx() }.roundToInt().coerceIn(200, 2000)
@@ -727,6 +777,7 @@ private fun PdfPane(
                         modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
                     )
                     DropdownMenu(expanded = menuAt == i, onDismissRequest = { menuAt = null }) {
+                        DropdownMenuItem(text = { Text("이 쪽에 대해 AI에게 질문") }, onClick = { menuAt = null; ask(i) })
                         DropdownMenuItem(
                             text = { Text(if (strokes.isEmpty()) "이 쪽에 표기가 없습니다" else "이 쪽 표기 지우기") },
                             enabled = strokes.isNotEmpty(),

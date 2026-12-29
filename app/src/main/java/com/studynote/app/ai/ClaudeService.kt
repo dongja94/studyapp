@@ -56,6 +56,52 @@ class ClaudeService(apiKey: String, private val model: String) {
         return run(SYSTEM_PROMPT, listOf(LectureInput.Text(prompt)), Schemas.quizOnly(), 16000L)
     }
 
+    /**
+     * 교재 질문 대화. [context] 는 첫 질문 앞에 붙는 교재 내용(글·그림), [turns] 는 (사용자인가, 글) 차례대로 — 첫째는 사용자의 질문.
+     * 답은 받는 대로 [onText] 에 조각으로 흘려 주고, 끝나면 전체 답을 돌려준다.
+     */
+    fun ask(system: String, context: List<LectureInput>, turns: List<Pair<Boolean, String>>, onText: (String) -> Unit): String {
+        require(turns.isNotEmpty() && turns.first().first)
+        val b = MessageCreateParams.builder()
+            .model(model)
+            .maxTokens(8000L)
+            .addBeta(AnthropicBeta.SERVER_SIDE_FALLBACK_2026_07_01)
+            .fallbacksDefault()
+            .system(system)
+        turns.forEachIndexed { i, (user, text) ->
+            when {
+                i == 0 -> b.addUserMessageOfContentBlockParams(blocksOf(context + LectureInput.Text(text)))
+                user -> b.addUserMessage(text)
+                else -> b.addAssistantMessage(text)
+            }
+        }
+        val all = StringBuilder()
+        var stopReason: BetaStopReason? = null
+        client.beta().messages().createStreaming(b.build()).use { stream ->
+            stream.stream().forEach { event ->
+                event.contentBlockDelta().ifPresent { d -> d.delta().text().ifPresent { all.append(it.text()); onText(it.text()) } }
+                event.messageDelta().ifPresent { d -> d.delta().stopReason().ifPresent { stopReason = it } }
+            }
+        }
+        if (stopReason == BetaStopReason.REFUSAL && all.isBlank()) throw AiRefusedException("AI가 이 질문에 답하지 않았습니다.")
+        return all.toString()
+    }
+
+    private fun blocksOf(inputs: List<LectureInput>): List<BetaContentBlockParam> = inputs.map { input ->
+        when (input) {
+            is LectureInput.Text -> BetaContentBlockParam.ofText(BetaTextBlockParam.builder().text(input.text).build())
+            is LectureInput.Image -> BetaContentBlockParam.ofImage(
+                BetaImageBlockParam.builder()
+                    .source(
+                        BetaBase64ImageSource.builder()
+                            .data(encode(input.bitmap, input.png))
+                            .mediaType(if (input.png) BetaBase64ImageSource.MediaType.IMAGE_PNG else BetaBase64ImageSource.MediaType.IMAGE_JPEG)
+                            .build()
+                    ).build()
+            )
+        }
+    }
+
     private fun run(system: String, inputs: List<LectureInput>, schema: Map<String, Any>, maxTokens: Long): String {
         val blocks = inputs.map { input ->
             when (input) {
