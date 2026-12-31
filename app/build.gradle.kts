@@ -13,8 +13,8 @@ android {
         applicationId = "com.studynote.app"
         minSdk = 29          // Galaxy Tab S6 Lite 이상 (Android 10+)
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.4.0"
+        versionCode = 7
+        versionName = "1.4.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // 갤럭시 탭은 ARM 기기이므로 x86 네이티브 라이브러리 제외 (APK 용량 절감)
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
