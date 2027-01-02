@@ -1,4 +1,4 @@
-// 원격 MCP 서버 (Streamable HTTP, JSON 응답). claude.ai·Claude 앱의 커스텀 커넥터가
+// 원격 MCP 서버 (Streamable HTTP, JSON 응답). Claude·ChatGPT·Gemini 의 커스텀 커넥터가
 // 앱이 올린 수업 노트(필기 이미지·칠판 사진·교재 표기·녹음 전사)를 읽고, 정리 결과를 저장한다.
 // 앱은 저장된 정리를 가져가 "AI 정리" 화면에 보여 준다.
 import fs from 'node:fs';
@@ -28,10 +28,10 @@ save_summary 의 각 항목:
 - reviewTips: 복습 순서와 방법 (오늘/3일 후/1주 후) / unclearParts: 선생님께 확인하면 좋을 불확실한 부분`;
 
 const INSTRUCTIONS = `스터디노트(studynote) 서버입니다. 학생이 태블릿 앱에서 올린 수업 노트를 읽고 정리해 저장하면, 앱이 그 정리를 가져가 보여 줍니다.
-계정: 이 커넥터에 로그인한 계정 자신의 노트와, 그 계정을 'Claude 커넥터 로그인 계정'으로 지정한 학생들(관리하는 계정)의 노트를 다룰 수 있습니다.
+계정: 이 커넥터에 로그인한 계정 자신의 노트와, 그 계정을 'AI 커넥터 로그인 계정'으로 지정한 학생들(관리하는 계정)의 노트를 다룰 수 있습니다.
 - 사용자가 자기 스터디노트 ID 를 알려 주며 요청하면 (예: "ID kim 의 노트 정리해 줘") 모든 도구에 user="kim" 을 넘기세요.
 - ID 를 말하지 않으면 user 를 비웁니다 (로그인한 계정 자신). list_users 로 관리하는 계정과 각자의 대기 노트 수를 볼 수 있습니다.
-- 관리하지 않는 ID 는 거절됩니다. 그 학생이 앱 설정에서 이 계정을 'Claude 커넥터 로그인 계정'으로 적어야 합니다.
+- 관리하지 않는 ID 는 거절됩니다. 그 학생이 앱 설정에서 이 계정을 'AI 커넥터 로그인 계정'으로 적어야 합니다.
 작업 순서:
 1. list_notes 로 정리를 기다리는 노트(기본)를 찾습니다.
 2. get_note 로 노트 자료를 모두 받습니다. 이미지가 많으면 여러 번에 나눠 오니, 안내하는 from 으로 끝까지 받으세요.
@@ -127,7 +127,9 @@ function normSummary(a) {
 }
 
 export function mcpRoutes(ctx) {
-  const { json, oauth, q } = ctx;
+  const { json, oauth, q, push } = ctx;
+  // AI 가 저장하면 노트 주인의 앱에 푸시 → 앱이 바로 가져오고 알림을 띄운다 (기다리지 않음)
+  const notify = (n, kind, by) => { push?.send(n.user_id, { type: kind, note: n.client_id, subject: n.subject, title: n.title, by }); };
 
   // 노트 주인: user 가 비었거나 자신이면 로그인한 계정, 아니면 이 계정을 관리 계정으로 지정한 학생
   function ownerOf(auth, user) {
@@ -136,7 +138,7 @@ export function mcpRoutes(ctx) {
     const m = q.memberByName.get(auth.user.id, name);
     if (!m) {
       err(`'${name}' 은(는) 이 커넥터 계정(${auth.user.username})이 관리하는 계정이 아닙니다. ` +
-        `그 학생이 스터디노트 앱 설정의 'Claude 커넥터 로그인 계정'에 ${auth.user.username} 을(를) 적었는지, ID 가 맞는지 확인하세요. list_users 로 관리하는 계정을 볼 수 있습니다.`);
+        `그 학생이 스터디노트 앱 설정의 'AI 커넥터 로그인 계정'에 ${auth.user.username} 을(를) 적었는지, ID 가 맞는지 확인하세요. list_users 로 관리하는 계정을 볼 수 있습니다.`);
     }
     return { id: m.id, username: m.username, name: m.name || '', self: false };
   }
@@ -175,7 +177,7 @@ export function mcpRoutes(ctx) {
   // ---------- 도구 ----------
   const tools = {
     list_users: {
-      description: '이 커넥터 계정이 다룰 수 있는 계정: 로그인한 계정 자신과, 이 계정을 \'Claude 커넥터 로그인 계정\'으로 지정한 학생들. 각자 정리를 기다리는 노트 수.',
+      description: '이 커넥터 계정이 다룰 수 있는 계정: 로그인한 계정 자신과, 이 계정을 \'AI 커넥터 로그인 계정\'으로 지정한 학생들. 각자 정리를 기다리는 노트 수.',
       inputSchema: { type: 'object', properties: {} },
       annotations: { title: '계정 목록', readOnlyHint: true },
       run(auth) {
@@ -296,7 +298,8 @@ export function mcpRoutes(ctx) {
         const { n, o } = noteOf(auth, a);
         const s = normSummary(a);
         q.saveSummary.run(JSON.stringify(s), meta.clientName, Date.now(), n.id);
-        return `${o.self ? '' : `${o.username} 의 `}노트 ${n.id} (${n.subject}) 의 정리를 저장했습니다: 핵심 ${s.keyPoints.length}개, 용어 ${s.terms.length}개, 복습 카드 ${s.flashcards.length}장, 문제 ${s.quiz.length}개${s.bookNotes.length ? `, 교재 표기 ${s.bookNotes.length}곳` : ''}. 앱이 다음 동기화 때 가져갑니다.`;
+        notify(n, 'summary', meta.clientName);
+        return `${o.self ? '' : `${o.username} 의 `}노트 ${n.id} (${n.subject}) 의 정리를 저장했습니다: 핵심 ${s.keyPoints.length}개, 용어 ${s.terms.length}개, 복습 카드 ${s.flashcards.length}장, 문제 ${s.quiz.length}개${s.bookNotes.length ? `, 교재 표기 ${s.bookNotes.length}곳` : ''}. 앱에 알렸습니다.`;
       },
     },
 
@@ -319,7 +322,7 @@ export function mcpRoutes(ctx) {
         required: ['note_id', 'quiz'],
       },
       annotations: { title: '문제 추가', readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      run(auth, a) {
+      run(auth, a, meta) {
         const { n, o } = noteOf(auth, a);
         if (!n.summary) err('먼저 save_summary 로 정리를 저장하세요.');
         const add = normQuiz(a.quiz);
@@ -327,7 +330,8 @@ export function mcpRoutes(ctx) {
         const s = JSON.parse(n.summary);
         s.quiz = [...(s.quiz || []), ...add];
         q.addQuiz.run(JSON.stringify(s), n.id);
-        return `${o.self ? '' : `${o.username} 의 `}노트 ${n.id} 에 문제 ${add.length}개를 더했습니다 (모두 ${s.quiz.length}개). 앱이 다음 동기화 때 가져갑니다.`;
+        notify(n, 'quiz', meta?.clientName);
+        return `${o.self ? '' : `${o.username} 의 `}노트 ${n.id} 에 문제 ${add.length}개를 더했습니다 (모두 ${s.quiz.length}개). 앱에 알렸습니다.`;
       },
     },
   };

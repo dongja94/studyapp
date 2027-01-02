@@ -1,4 +1,4 @@
-// 스터디노트 서버: 계정 관리 + 앱이 올린 수업 노트 보관 + Claude 커넥터(MCP)로 정리 받기
+// 스터디노트 서버: 계정 관리 + 앱이 올린 수업 노트 보관 + AI 커넥터(MCP: Claude·ChatGPT·Gemini)로 정리 받기
 //  - 로그인: Begent 계정(SSO, sso.begentgroup.com). 웹은 /auth/sso/start, 앱은 /api/auth/sso/exchange
 //  - 앱: 로그인 토큰 → PUT /api/notes/:clientId 로 노트를 올림 → GET /api/notes 로 정리 상태 확인 → 정리 가져감
 //  - Claude: 커스텀 커넥터(https://<호스트>/mcp, OAuth)로 노트를 읽고 save_summary 로 정리를 저장
@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { db, DATA, now, hashPassword, verifyPassword, newToken, hashToken, noteDir, USERNAME_RE, MIN_PASSWORD, MAX_NAME } from './db.js';
 import { oauthRoutes } from './oauth.js';
 import { mcpRoutes } from './mcp.js';
+import { push } from './push.js';
 import * as sso from './sso.js';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -80,14 +81,14 @@ const q = {
   noteIdsOf: db.prepare('SELECT id FROM notes WHERE user_id = ?'),
 
   // Claude 커넥터 로그인 계정(관리 계정) ↔ 학생
-  managerOf: db.prepare(`SELECT u.id, u.username, u.name, d.created_at FROM delegations d JOIN users u ON u.id = d.manager_id WHERE d.member_id = ?`),
+  managersOf: db.prepare(`SELECT u.id, u.username, u.name, d.created_at FROM delegations d JOIN users u ON u.id = d.manager_id WHERE d.member_id = ? ORDER BY d.created_at, u.username`),
   membersOf: db.prepare(`SELECT u.id, u.username, u.name, d.created_at,
       (SELECT COUNT(*) FROM notes n WHERE n.user_id = u.id AND (n.status = 'pending' OR n.request IS NOT NULL)) AS todo_count,
       (SELECT COUNT(*) FROM notes n WHERE n.user_id = u.id) AS note_count
     FROM delegations d JOIN users u ON u.id = d.member_id WHERE d.manager_id = ? ORDER BY u.username`),
   memberByName: db.prepare(`SELECT u.id, u.username, u.name FROM delegations d JOIN users u ON u.id = d.member_id
     WHERE d.manager_id = ? AND u.username = ?`),
-  setManager: db.prepare('INSERT INTO delegations (member_id, manager_id, created_at) VALUES (?, ?, ?) ON CONFLICT(member_id) DO UPDATE SET manager_id = excluded.manager_id, created_at = excluded.created_at'),
+  addManager: db.prepare('INSERT OR IGNORE INTO delegations (member_id, manager_id, created_at) VALUES (?, ?, ?)'),
   clearManager: db.prepare('DELETE FROM delegations WHERE member_id = ?'),
   removeMember: db.prepare('DELETE FROM delegations WHERE member_id = ? AND manager_id = ?'),
 };
@@ -362,11 +363,13 @@ async function updateMe(req, res) {
   json(res, 200, { user: userOut(q.userById.get(auth.user.id)) });
 }
 
-// ---------- Claude 커넥터 로그인 계정 (관리 계정) ----------
+// ---------- AI 커넥터 로그인 계정 (관리 계정, 여러 개) ----------
+const MAX_MANAGERS = 10;
 function delegationOut(userId) {
-  const m = q.managerOf.get(userId);
+  const managers = q.managersOf.all(userId).map((m) => ({ id: m.id, username: m.username, name: m.name || '', since: m.created_at }));
   return {
-    manager: m ? { username: m.username, name: m.name || '', since: m.created_at } : null,
+    managers,
+    manager: managers[0] || null,   // 예전 앱·화면용: 첫 번째
     members: q.membersOf.all(userId).map((u) => ({ id: u.id, username: u.username, name: u.name || '', since: u.created_at, todoCount: u.todo_count, noteCount: u.note_count })),
   };
 }
@@ -376,16 +379,27 @@ function getDelegation(req, res) {
   json(res, 200, { user: auth.user, ...delegationOut(auth.user.id) });
 }
 
-// 학생이 관리 계정을 정한다: 그 계정으로 로그인한 Claude 가 이 학생의 노트를 읽고 정리를 저장할 수 있게 된다
-async function setManager(req, res) {
+// 학생이 관리 계정들을 정한다: 그 계정들로 연결한 AI 가 이 학생의 노트를 읽고 정리를 저장할 수 있게 된다.
+// PUT /api/me/managers { usernames: [...] } 는 목록을 통째로 바꾼다 (빈 목록 = 내 계정으로만).
+// PUT /api/me/manager { username } 은 예전 앱용: 쉼표로 여러 개도 받는다
+async function setManagers(req, res) {
   const auth = requireAuth(req);
   const body = await readJson(req);
-  const name = clean(body.username, 64);
-  if (!name) fail(400, '관리 계정의 ID 를 적으세요');
-  const m = q.userByName.get(name);
-  if (!m) fail(404, `'${name}' 계정이 스터디노트 서버에 없습니다. 그 계정으로 한 번 로그인(앱 또는 웹)해야 지정할 수 있습니다`);
-  if (m.id === auth.user.id) fail(400, '자기 자신은 지정할 필요가 없습니다 (비워 두면 내 계정으로 연결합니다)');
-  q.setManager.run(auth.user.id, m.id, now());
+  const raw = Array.isArray(body.usernames) ? body.usernames : String(body.username ?? '').split(/[,\s]+/);
+  const names = [...new Set(raw.map((x) => clean(String(x), 64)).filter(Boolean).map((x) => x.toLowerCase()))];
+  if (names.length > MAX_MANAGERS) fail(400, `관리 계정은 ${MAX_MANAGERS}개까지 정할 수 있습니다`);
+  const users = names.map((name) => {
+    const m = q.userByName.get(name);
+    if (!m) fail(404, `'${name}' 계정이 스터디노트 서버에 없습니다. 그 계정으로 한 번 로그인(앱 또는 웹)해야 지정할 수 있습니다`);
+    if (m.id === auth.user.id) fail(400, '자기 자신은 지정할 필요가 없습니다 (비워 두면 내 계정으로 연결합니다)');
+    return m;
+  });
+  db.exec('BEGIN');
+  try {
+    q.clearManager.run(auth.user.id);
+    users.forEach((m, i) => q.addManager.run(auth.user.id, m.id, now() + i));
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
   json(res, 200, { user: auth.user, ...delegationOut(auth.user.id) });
 }
 
@@ -594,12 +608,12 @@ async function deleteNote(req, res, clientId) {
 
 // ---------- Claude 연결 (OAuth + MCP) ----------
 const oauth = oauthRoutes({ json, fail, clean, clientIp, origin, getAuth, checkLogin });
-const mcp = mcpRoutes({ json, oauth, q });
+const mcp = mcpRoutes({ json, oauth, q, push });
 
 // ---------- 라우팅 ----------
 const NOTE = '([A-Za-z0-9._-]{1,80})';
 const routes = [
-  ['GET', /^\/api\/health$/, (req, res) => json(res, 200, { ok: true })],
+  ['GET', /^\/api\/health$/, (req, res) => json(res, 200, { ok: true, push: push.enabled })],
   ['GET', /^\/api\/config$/, (req, res) => json(res, 200, { mcpUrl: `${PUBLIC_URL}/mcp`, ssoAccountUrl: sso.ssoAccountUrl, ssoSignupUrl: sso.ssoSignupUrl })],
   ['POST', /^\/api\/login$/, login],
   ['POST', /^\/api\/logout$/, logout],
@@ -610,7 +624,8 @@ const routes = [
   ['POST', /^\/api\/me\/password$/, () => fail(410, '비밀번호는 Begent 계정 관리(https://sso.begentgroup.com/account)에서 바꿉니다')],
   ['POST', /^\/api\/me\/delete$/, deleteMe],
   ['GET', /^\/api\/me\/delegation$/, getDelegation],
-  ['PUT', /^\/api\/me\/manager$/, setManager],
+  ['PUT', /^\/api\/me\/managers$/, setManagers],
+  ['PUT', /^\/api\/me\/manager$/, setManagers],
   ['DELETE', /^\/api\/me\/manager$/, clearManager],
   ['DELETE', /^\/api\/me\/members\/(\d+)$/, (req, res, url, id) => removeMember(req, res, id)],
   ['GET', /^\/api\/users$/, listUsers],
@@ -627,6 +642,24 @@ const routes = [
     json(res, 200, { ok: true });
   }],
   ['GET', /^\/api\/connections$/, (req, res) => json(res, 200, { connections: oauth.listGrants(requireAuth(req)) })],
+  // 앱 설정: 연결된 AI 목록. connected 는 커넥터가 연결된 AI (내 계정 + 커넥터 로그인 계정)
+  ['GET', /^\/api\/ai\/grants$/, (req, res) => {
+    const auth = requireAuth(req);
+    const managers = q.managersOf.all(auth.user.id).map((m) => m.id);
+    json(res, 200, { grants: oauth.listGrants(auth), connected: oauth.connectedAis([auth.user.id, ...managers]) });
+  }],
+  // 앱 푸시(FCM) 기기 토큰: 로그인 세션에 묶는다 (로그아웃하면 함께 지워짐)
+  ['POST', /^\/api\/push\/register$/, async (req, res) => {
+    const auth = requireAuth(req);
+    const body = await readJson(req);
+    if (!push.register(auth.user.id, auth.tokenId, body.token, body.platform)) fail(400, '잘못된 푸시 토큰입니다');
+    json(res, 200, { ok: true, push: push.enabled });
+  }],
+  ['POST', /^\/api\/push\/unregister$/, async (req, res) => {
+    const auth = requireAuth(req);
+    push.unregister(auth.user.id, (await readJson(req)).token);
+    json(res, 200, { ok: true });
+  }],
   ['DELETE', /^\/api\/connections\/(\d+)$/, (req, res, url, id) => { oauth.dropGrant(requireAuth(req), id); json(res, 200, { ok: true }); }],
   ['GET', /^\/api\/notes$/, listNotes],
   ['PUT', new RegExp(`^/api/notes/${NOTE}$`), (req, res, url, id) => putNote(req, res, id)],

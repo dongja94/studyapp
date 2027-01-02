@@ -33,9 +33,10 @@ import java.time.LocalDate
 /**
  * Wi-Fi 연결 + 수업이 끝난 뒤에 실행되는 AI 처리 작업.
  *  1) 녹음 → 기기 내 음성인식으로 전사 (결과는 캐시해 재시도 시 재사용)
- *  2) 필기 페이지 렌더링 + 칠판 사진 + 교재 표기 + 전사본을 Claude 로 보내 정리
+ *  2) 필기 페이지 렌더링 + 칠판 사진 + 교재 표기 + 전사본을 고른 AI(Claude·GPT·Gemini API)로 보내 정리
  *  3) 요약/핵심/용어/복습카드/퀴즈 저장
- * Claude 커넥터 방식이면 2) 대신 같은 자료를 스터디노트 서버에 올리고, Claude 가 서버에서 정리하면 ServerSyncWorker 가 가져온다.
+ * 커넥터 방식(via = "ai:<k>")이면 2) 대신 같은 자료를 스터디노트 서버에 올리고, 그 AI 가 커넥터로 정리하면 ServerSyncWorker 가 가져온다.
+ * 어느 AI 로 할지는 inputData 의 via ("api:<p>" | "ai:<k>"), 없으면 설정의 자동 정리 AI.
  */
 class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     private val db = AppDatabase.get(ctx)
@@ -45,24 +46,28 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
         val sessionId = inputData.getLong("sessionId", -1)
         val kind = inputData.getString("kind") ?: AiScheduler.KIND_LECTURE
         if (sessionId < 0) return Result.failure()
+        val via = inputData.getString("via") ?: settings.summaryVia
 
         // 수업 중(녹음/필기/시간표상 수업시간)이면 나중으로 미룬다
         // (Wi-Fi 조건은 WorkManager 제약으로 이미 보장됨)
-        AiPolicy.blockReason(applicationContext, checkNetwork = false)?.let { reason ->
+        AiPolicy.blockReason(applicationContext, checkNetwork = false, via = via)?.let { reason ->
             if (kind == AiScheduler.KIND_LECTURE) db.sessions().setAiStatus(sessionId, AiStatus.QUEUED, reason)
-            val delay = if (!AiPolicy.configured(settings)) 60L else AiPolicy.deferMinutes(applicationContext)
+            val delay = if (!AiPolicy.configured(settings, via)) 60L else AiPolicy.deferMinutes(applicationContext)
             AiScheduler.defer(applicationContext, inputData, delay)
             return Result.success()
         }
 
-        fg(if (settings.connectorMode) "노트를 스터디노트 서버에 올리는 중…" else "수업 내용을 AI로 정리하는 중…")
+        fg(if (Via.connector(via) != null) "노트를 스터디노트 서버에 올리는 중…" else "수업 내용을 AI로 정리하는 중…")
 
         return try {
             when (kind) {
-                AiScheduler.KIND_MORE_QUIZ -> moreQuiz(sessionId)
-                else -> lecture(sessionId)
+                AiScheduler.KIND_MORE_QUIZ -> moreQuiz(sessionId, via)
+                else -> lecture(sessionId, via)
             }
             Result.success()
+        } catch (e: AiHttpException) {
+            // GPT·Gemini API: 429/5xx 는 잠시 뒤 다시, 나머지(키 오류 등)는 실패로 알린다
+            if (e.temporary) retryOrFail(sessionId, kind, "${e.message}, 잠시 후 재시도합니다") else fail(sessionId, kind, e.message ?: "AI 오류")
         } catch (e: UnauthorizedException) {
             fail(sessionId, kind, "API 키가 올바르지 않습니다. 설정을 확인하세요.")
         } catch (e: PermissionDeniedException) {
@@ -99,7 +104,7 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
         return Result.failure()
     }
 
-    private suspend fun lecture(sessionId: Long) {
+    private suspend fun lecture(sessionId: Long, via: String) {
         val session = db.sessions().get(sessionId) ?: return
         db.sessions().setAiStatus(sessionId, AiStatus.PROCESSING)
 
@@ -108,7 +113,7 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
         val transcript = transcriptFor(sessionId)
 
         // 2) 입력 구성
-        fg("Claude가 수업을 정리하는 중…")
+        fg("AI에게 보낼 자료를 준비하는 중…")
         val inputs = mutableListOf<LectureInput>()
         inputs += LectureInput.Text(
             "과목: ${session.subject}\n날짜: ${LocalDate.ofEpochDay(session.dateEpochDay)}\n수업 제목(학생 입력): ${session.title}"
@@ -162,8 +167,9 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
             throw IllegalStateException("정리할 필기, 사진, 교재 표기, 녹음이 없습니다.")
         }
 
-        // 3-a) Claude 커넥터 방식: 서버에 올리고 Claude 의 정리를 기다린다
-        if (settings.connectorMode) {
+        // 3-a) 커넥터 방식: 서버에 올리고 그 AI 의 정리를 기다린다 (요청은 화면의 "○○ 에 요청 보내기")
+        Via.connector(via)?.let { k ->
+            settings.provider = k
             fg("노트를 스터디노트 서버에 올리는 중…")
             val note = StudyServer(settings).uploadNote(
                 sessionId, session.subject, session.title, LocalDate.ofEpochDay(session.dateEpochDay).toString(), inputs,
@@ -175,31 +181,30 @@ class AiWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, pa
                 db.sessions().setAiStatus(sessionId, AiStatus.WAITING, null)   // 안내 문구는 화면이 설정(커넥터 로그인 계정)에 맞춰 만든다
                 ServerSyncWorker.syncNow(applicationContext)
             }
-            ServerSyncWorker.schedulePeriodic(applicationContext)
             return
         }
 
-        // 3-b) API 키 방식: Claude 호출 후 저장
-        val json = withContext(Dispatchers.IO) {
-            ClaudeService(settings.apiKey, settings.model).summarizeLecture(inputs)
-        }
-        LectureResults.apply(applicationContext, sessionId, json, transcript, settings.model)
+        // 3-b) API 키 방식: 고른 AI 호출 후 저장
+        val p = Via.api(via) ?: throw IllegalStateException("정리할 AI 를 고르세요 (설정)")
+        fg("${AiProviders.api(p)?.name ?: "AI"}가 수업을 정리하는 중…")
+        val json = withContext(Dispatchers.IO) { AiClients.of(settings, p).summarizeLecture(inputs) }
+        LectureResults.apply(applicationContext, sessionId, json, transcript, settings.apiLabel(p))
     }
 
-    private suspend fun moreQuiz(sessionId: Long) {
-        if (settings.connectorMode) {
-            // Claude 가 list_notes 에서 요청을 보고 add_quiz 로 문제를 더하면 ServerSyncWorker 가 가져온다
+    private suspend fun moreQuiz(sessionId: Long, via: String) {
+        if (Via.connector(via) != null) {
+            // AI 가 list_notes 에서 요청을 보고 add_quiz 로 문제를 더하면 ServerSyncWorker 가 가져온다
             val count = inputData.getInt("count", 5)
             StudyServer(settings).requestMoreQuiz(sessionId, count, inputData.getString("difficulty") ?: "보통")
-            ServerSyncWorker.schedulePeriodic(applicationContext)
             return
         }
         val result = db.study().result(sessionId) ?: throw IllegalStateException("먼저 수업 정리를 완료하세요.")
         val existing = db.study().questions(sessionId).map { it.question }
         val count = inputData.getInt("count", 5)
         val difficulty = inputData.getString("difficulty") ?: "보통"
+        val p = Via.api(via) ?: throw IllegalStateException("문제를 만들 AI 를 고르세요 (설정)")
         val json = withContext(Dispatchers.IO) {
-            ClaudeService(settings.apiKey, settings.model).moreQuiz(result.resultJson, existing, count, difficulty)
+            AiClients.of(settings, p).moreQuiz(result.resultJson, existing, count, difficulty)
         }
         db.study().insertQuestions(LectureResults.parseQuiz(sessionId, JSONObject(json).optJSONArray("quiz")))
     }

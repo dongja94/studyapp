@@ -1,9 +1,6 @@
 package com.studynote.app.ui
 
-import android.content.ActivityNotFoundException
-import android.content.Intent
 import android.graphics.Bitmap
-import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -57,7 +54,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.studynote.app.ai.ClaudeService
+import com.studynote.app.ai.AiClients
+import com.studynote.app.ai.AiProviders
 import com.studynote.app.ai.LectureInput
 import com.studynote.app.settings.AppSettings
 import kotlinx.coroutines.Dispatchers
@@ -67,7 +65,6 @@ import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.URLEncoder
 
 /**
  * 교재에서 무엇에 대해 묻는지.
@@ -110,8 +107,11 @@ private fun contextText(c: AskContext) = buildString {
     append("\n\n학생의 질문:\n")
 }
 
-/** API 키가 없을 때 claude.ai 에 넘길 첫 메시지 (주소 길이 때문에 문맥은 줄인다) */
-private fun claudeAiPrompt(c: AskContext, question: String) = buildString {
+/**
+ * AI 앱(Claude·ChatGPT·Gemini)에 넘길 첫 메시지. 교재는 서버에 없어서 커넥터로 읽을 수 없으니 교재 부분을 글에 직접 넣는다
+ * (주소 길이 때문에 문맥은 줄인다. 그림은 넘길 수 없다)
+ */
+private fun aiAppPrompt(c: AskContext, question: String) = buildString {
     append("교재 \"${c.bookTitle}\"")
     if (c.where.isNotBlank()) append(" (${c.where})")
     append(" 의 다음 부분에 대해 질문이 있어. 한국어로 쉽게 설명해 줘.\n\n")
@@ -126,7 +126,11 @@ private val SUGGESTIONS = listOf("쉽게 설명해 줘", "핵심만 요약해 �
 fun BookAskSheet(ctx: AskContext, onQuote: (String) -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val settings = remember { AppSettings(context) }
-    val apiKey = remember { settings.apiKey }
+    // 한 목록에: 키를 넣은 API(여기서 바로 답) + 쓰는 AI 앱(교재 부분과 질문을 넣어 그 앱으로)
+    val choices = remember { aiChoices(settings, needsServer = false, appLabel = "앱에서 묻기 (구독)") }
+    var pick by remember { mutableStateOf(defaultChoice(settings, choices)) }
+    val appAi = pickedAi(pick)?.let { AiProviders.connector(it) }   // AI 앱으로 넘기는 중이면 그 AI
+    val sendToApp = rememberAiSender()
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val turns = remember { mutableStateListOf<Turn>() }
@@ -137,19 +141,13 @@ fun BookAskSheet(ctx: AskContext, onQuote: (String) -> Unit, onDismiss: () -> Un
     val listState = rememberLazyListState()
     val suggestions = remember(ctx.original) { (if (ctx.original) listOf("해석하고 어려운 단어·문법을 설명해 줘") else emptyList()) + SUGGESTIONS }
 
-    fun openClaudeAi(question: String) {
-        val url = "https://claude.ai/new?q=" + URLEncoder.encode(claudeAiPrompt(ctx, question), "UTF-8")
-        try {
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (_: ActivityNotFoundException) {
-            Toast.makeText(context, "브라우저를 열 수 없습니다", Toast.LENGTH_SHORT).show()
-        }
-    }
-
     fun send(q: String) {
         val question = q.trim()
         if (question.isEmpty() || streaming != null) return
-        if (apiKey.isBlank()) { openClaudeAi(question); return }
+        val v = pick ?: return
+        rememberPick(settings, v)
+        pickedAi(v)?.let { k -> sendToApp(k, aiAppPrompt(ctx, question)); return }
+        val p = pickedApi(v) ?: return
         input = ""; error = null
         turns += Turn(true, question)
         val history = turns.map { it.user to it.text }
@@ -165,7 +163,7 @@ fun BookAskSheet(ctx: AskContext, onQuote: (String) -> Unit, onDismiss: () -> Un
             try {
                 val answer = withContext(Dispatchers.IO) {
                     val me = coroutineContext
-                    ClaudeService(apiKey, settings.model).ask(ASK_SYSTEM, contextInputs, history) { piece ->
+                    AiClients.of(settings, p).chat(ASK_SYSTEM, contextInputs, history) { piece ->
                         me.ensureActive()   // "멈춤" → 받던 스트림을 끊는다
                         synchronized(sb) { sb.append(piece) }
                     }
@@ -193,7 +191,8 @@ fun BookAskSheet(ctx: AskContext, onQuote: (String) -> Unit, onDismiss: () -> Un
                 Icon(Icons.Default.AutoAwesome, null, tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(8.dp))
                 Text("교재에 대해 AI에게 질문", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                if (apiKey.isBlank()) Text("claude.ai 에서 답합니다", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                if (turns.isEmpty() && streaming == null) AiPickerField(choices, pick, { pick = it })
+                else Text(choices.firstOrNull { it.value == pick }?.label.orEmpty(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
             }
             Spacer(Modifier.size(8.dp))
             LazyColumn(state = listState, modifier = Modifier.weight(1f, fill = false).heightIn(max = 560.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -211,8 +210,8 @@ fun BookAskSheet(ctx: AskContext, onQuote: (String) -> Unit, onDismiss: () -> Un
                             ctx.passage, style = MaterialTheme.typography.bodySmall, maxLines = 4, overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(top = 4.dp),
                         )
-                        if (apiKey.isBlank()) Text(
-                            "API 키가 없어 질문을 보내면 claude.ai 가 브라우저로 열리고, 교재 부분과 질문이 들어간 채로 시작합니다" +
+                        if (appAi != null) Text(
+                            "질문을 보내면 ${appAi.name} 가 열리고, 교재 부분과 질문이 들어간 채로 시작합니다" +
                                 (if (ctx.image != null) " (그림은 함께 보낼 수 없어요)" else "") + ". 설정에서 API 키를 넣으면 여기서 바로 답을 받습니다.",
                             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline, modifier = Modifier.padding(top = 6.dp),
                         )
@@ -265,7 +264,7 @@ fun BookAskSheet(ctx: AskContext, onQuote: (String) -> Unit, onDismiss: () -> Un
                     placeholder = { Text(if (turns.isEmpty()) "궁금한 것을 적으세요" else "이어서 질문하기") },
                 )
                 if (streaming != null) TextButton(onClick = { job?.cancel() }) { Text("멈춤") }
-                else if (apiKey.isBlank()) Button(onClick = { send(input) }, enabled = input.isNotBlank(), modifier = Modifier.padding(start = 8.dp)) { Text("claude.ai") }
+                else if (appAi != null) Button(onClick = { send(input) }, enabled = input.isNotBlank(), modifier = Modifier.padding(start = 8.dp)) { Text("${appAi.name} 에 묻기") }
                 else IconButton(onClick = { send(input) }, enabled = input.isNotBlank()) { Icon(Icons.AutoMirrored.Filled.Send, "질문 보내기") }
             }
         }

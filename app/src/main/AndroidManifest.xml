@@ -63,6 +63,15 @@
             android:foregroundServiceType="dataSync"
             tools:node="merge" />
 
+        <!-- 앱 푸시(FCM): AI 가 커넥터로 정리·문제를 저장하면 바로 가져온다 -->
+        <service
+            android:name=".ai.PushService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
         <!-- ML Kit 사람 분리 모델을 앱 설치 시 받아두기 -->
         <meta-data
             android:name="com.google.mlkit.vision.DEPENDENCIES"

@@ -1,6 +1,7 @@
 package com.studynote.app
 
 import android.app.Application
+import com.studynote.app.ai.PushRegistrar
 import com.studynote.app.ai.ServerSyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -8,8 +9,10 @@ import kotlinx.coroutines.SupervisorJob
 class StudyApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        // Claude 커넥터 방식이면 서버의 정리를 주기적으로 가져온다
-        ServerSyncWorker.schedulePeriodic(this)
+        // AI 커넥터가 저장한 정리는 푸시로 알려 온다 (예전의 15분 주기 확인은 지운다)
+        ServerSyncWorker.cancelLegacyPeriodic(this)
+        // AI 가 커넥터로 정리를 저장하면 서버가 푸시로 알린다 (google-services.json 이 있을 때)
+        PushRegistrar.register(this)
     }
 
     companion object {

@@ -19,7 +19,7 @@ class ServerException(val status: Int, msg: String) : IOException(msg)
 
 /**
  * 스터디노트 서버 (studynote.begentgroup.com) 와 주고받기.
- *  - 노트(필기·사진·교재 표기 이미지 + 글) 올리기 → Claude 커넥터가 서버에서 읽고 정리를 저장
+ *  - 노트(필기·사진·교재 표기 이미지 + 글) 올리기 → AI 커넥터(Claude·ChatGPT·Gemini)가 서버에서 읽고 정리를 저장
  *  - 정리 상태·결과 가져오기, "문제 더 만들기" 요청
  */
 class StudyServer(private val settings: AppSettings) {
@@ -42,31 +42,47 @@ class StudyServer(private val settings: AppSettings) {
         token
     }
 
-    /** Claude 커넥터 로그인 계정: 내 ID, 내가 정한 관리 계정, 나를 관리 계정으로 정한 사람들 */
-    data class Delegation(val username: String, val manager: String?, val managerName: String, val members: List<String>)
+    /** AI 커넥터 로그인 계정: 내 ID, 내가 정한 관리 계정들(여러 개), 나를 관리 계정으로 정한 사람들 */
+    data class Delegation(val username: String, val managers: List<String>, val members: List<String>)
 
     private fun delegationOf(o: JSONObject): Delegation {
-        val m = o.optJSONObject("manager")
+        val ms = o.optJSONArray("managers")
+        val managers = if (ms != null) List(ms.length()) { ms.getJSONObject(it).optString("username") }.filter { it.isNotBlank() }
+            else listOfNotNull(o.optJSONObject("manager")?.optString("username")?.takeIf { it.isNotBlank() })   // 예전 서버
         val arr = o.optJSONArray("members")
         val d = Delegation(
             username = o.optJSONObject("user")?.optString("username").orEmpty(),
-            manager = m?.optString("username")?.takeIf { it.isNotBlank() },
-            managerName = m?.optString("name").orEmpty(),
+            managers = managers,
             members = List(arr?.length() ?: 0) { arr!!.getJSONObject(it).optString("username") },
         )
         if (d.username.isNotBlank()) settings.serverUsername = d.username
-        settings.connectorManager = d.manager.orEmpty()
+        settings.connectorManager = d.managers.joinToString(", ")
         return d
     }
 
     suspend fun delegation(): Delegation = withContext(Dispatchers.IO) { delegationOf(call("GET", "/api/me/delegation", null)) }
 
-    /** 관리 계정 정하기 (빈 값이면 비움 = 내 계정으로 연결) */
-    suspend fun setManager(username: String): Delegation = withContext(Dispatchers.IO) {
-        delegationOf(
-            if (username.isBlank()) call("DELETE", "/api/me/manager", null)
-            else call("PUT", "/api/me/manager", JSONObject().put("username", username.trim()).toString())
-        )
+    /** 관리 계정들 정하기 (통째로 바꿈, 빈 목록이면 비움 = 내 계정으로 연결) */
+    suspend fun setManagers(usernames: List<String>): Delegation = withContext(Dispatchers.IO) {
+        delegationOf(call("PUT", "/api/me/managers", JSONObject().put("usernames", org.json.JSONArray(usernames)).toString()))
+    }
+
+    /** 앱 푸시(FCM) 기기 토큰 */
+    suspend fun registerPush(token: String) = withContext(Dispatchers.IO) {
+        call("POST", "/api/push/register", JSONObject().put("token", token).put("platform", "android").toString())
+    }
+
+    suspend fun unregisterPush(token: String) = withContext(Dispatchers.IO) {
+        call("POST", "/api/push/unregister", JSONObject().put("token", token).toString())
+    }
+
+    /**
+     * 커넥터가 연결된 AI (claude | chatgpt | gemini; 커넥터 로그인 계정의 연결 포함)를 받아 설정에 반영한다.
+     * 처음 보는 연결은 '쓰는 AI' 에 자동으로 켠다. 새로 켠 것을 돌려준다.
+     */
+    suspend fun syncConnectedAis(): List<String> = withContext(Dispatchers.IO) {
+        val arr = call("GET", "/api/ai/grants", null).optJSONArray("connected")
+        settings.syncConnectedAis(List(arr?.length() ?: 0) { arr!!.optString(it) })
     }
 
     suspend fun logout() = withContext(Dispatchers.IO) {

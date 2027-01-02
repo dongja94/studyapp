@@ -71,7 +71,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.studynote.app.ai.AiPolicy
+import com.studynote.app.ai.AiChoice
+import com.studynote.app.ai.AiProviders
 import com.studynote.app.ai.AiScheduler
+import com.studynote.app.ai.ConnectorPrompts
+import com.studynote.app.ai.StudyServer
+import com.studynote.app.ai.Via
 import com.studynote.app.ai.ServerSyncWorker
 import com.studynote.app.settings.AppSettings
 import com.studynote.app.ai.Transcriber
@@ -116,18 +121,33 @@ fun SessionDetailScreen(sessionId: Long, onBack: () -> Unit, openNote: (Int) -> 
     val player = remember { SessionAudioPlayer() }
     DisposableEffect(Unit) { onDispose { player.release() } }
     LaunchedEffect(Unit) { while (true) { blockReason = AiPolicy.blockReason(ctx); delay(15_000) } }
-    val connector = remember { AppSettings(ctx).let { it.connectorMode && it.serverLoggedIn } }
-    // Claude 커넥터 방식: 화면을 열 때 서버에 새 정리가 있는지 확인
-    LaunchedEffect(Unit) { if (connector) runCatching { ServerSyncWorker.sync(ctx) } }
+    val settings = remember { AppSettings(ctx) }
+    val loggedIn = remember { settings.serverLoggedIn }
+    val send = rememberAiSender()
+    // 이 수업을 마지막으로 어느 AI 로 정리했는지 ("api:<p>" | "ai:<k>")
+    var via by remember { mutableStateOf(settings.sessionVia(sessionId)) }
+    // 커넥터: 화면을 열 때 서버에 새 정리가 있는지 확인
+    LaunchedEffect(Unit) { if (loggedIn) runCatching { ServerSyncWorker.sync(ctx) } }
     val syncNow: () -> Unit = {
         scope.launch {
             val msg = try {
                 val n = ServerSyncWorker.sync(ctx)
-                if (n > 0) "Claude 의 정리를 가져왔습니다" else "아직 새 정리가 없습니다. Claude 에서 정리를 요청하세요"
+                if (n > 0) "AI 의 정리를 가져왔습니다" else "아직 새 정리가 없습니다. AI 에 정리를 요청하세요"
             } catch (e: Exception) { "서버에 연결하지 못했습니다: ${e.message}" }
             android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show()
         }
     }
+    // 정리 요청: 어느 AI 로 할지 (하나뿐이면 묻지 않음)
+    var pickLecture by remember { mutableStateOf(false) }
+    val lectureChoices = remember(pickLecture) { aiChoices(settings, appLabel = "앱에 부탁 (구독 · 서버에 올림)") }
+    fun requestLecture(v: String) {
+        rememberPick(settings, v); via = v
+        scope.launch { AiScheduler.enqueueLecture(ctx, sessionId, v) }
+    }
+    // 커넥터: 정리 요청 글을 AI 앱으로 (쓰는 AI 가 여럿이면 고름)
+    var pickSend by remember { mutableStateOf(false) }
+    val sendChoices = remember(pickSend) { aiChoices(settings, api = false, appLabel = "에 요청 보내기") }
+    fun sendSummary(k: String) { settings.provider = k; send(k, ConnectorPrompts.summarize(settings)) }
 
     val json = remember(result) { result?.let { runCatching { JSONObject(it.resultJson) }.getOrNull() } }
     val s = session ?: return
@@ -154,14 +174,19 @@ fun SessionDetailScreen(sessionId: Long, onBack: () -> Unit, openNote: (Int) -> 
                             Icon(Icons.Default.School, null); Spacer(Modifier.width(4.dp)); Text("복습 카드 ${cards.size}")
                         }
                     }
+                    RefreshAiButton()
                     IconButton(onClick = { confirmDelete = true }) { Icon(Icons.Default.Delete, "삭제") }
                 },
             )
         },
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            AiStatusBar(s.aiStatus, s.aiError, blockReason, hasResult = result != null, connector = connector, onSync = syncNow) {
-                scope.launch { AiScheduler.enqueueLecture(ctx, sessionId) }
+            AiStatusBar(
+                s.aiStatus, s.aiError, blockReason, hasResult = result != null, via = via, loggedIn = loggedIn, onSync = syncNow,
+                onSend = { sendChoices.singleOrNull()?.let { sendSummary(it.key) } ?: run { pickSend = true } },
+            ) {
+                val cs = aiChoices(settings, appLabel = "앱에 부탁 (구독 · 서버에 올림)")
+                cs.singleOrNull()?.let { requestLecture(it.value) } ?: run { pickLecture = true }
             }
             val tabs = listOf("AI 정리", "필기 ${pages.size}", "칠판 ${photos.size}", "녹음 · 전사", "문제 ${questions.size}")
             TabRow(selectedTabIndex = tab) {
@@ -177,12 +202,36 @@ fun SessionDetailScreen(sessionId: Long, onBack: () -> Unit, openNote: (Int) -> 
                     }
                     4 -> QuizTab(questions, enabled = result != null,
                         onAnswer = { q, ok -> scope.launch { repo.db.study().updateQuestion(q.copy(lastResult = ok)) } },
-                        onMore = { count, diff -> AiScheduler.enqueueMoreQuiz(ctx, sessionId, count, diff) },
-                        blockReason = blockReason, connector = connector)
+                        quizChoices = aiChoices(settings, connector = result?.model?.contains("커넥터") == true, appLabel = "앱에 부탁 (구독 · 커넥터)"),
+                        onMore = { count, diff, v ->
+                            rememberPick(settings, v)
+                            pickedAi(v)?.let { k ->
+                                // 서버에 요청을 남기고, 그 AI 앱에 문제를 더해 달라고 보낸다
+                                scope.launch {
+                                    try {
+                                        StudyServer(settings).requestMoreQuiz(sessionId, count, diff)
+                                        send(k, ConnectorPrompts.moreQuiz(settings, s.subject, s.title, LocalDate.ofEpochDay(s.dateEpochDay).toString(), count, diff))
+                                    } catch (e: Exception) {
+                                        android.widget.Toast.makeText(ctx, "서버에 요청하지 못했습니다: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            } ?: AiScheduler.enqueueMoreQuiz(ctx, sessionId, count, diff, v)
+                        },
+                        blockReason = blockReason)
                 }
             }
         }
     }
+
+    if (pickLecture) AiChoiceDialog(
+        "어느 AI 로 정리할까요?", lectureChoices,
+        note = "API 는 Wi-Fi 에서 바로 정리하고, AI 앱은 노트를 서버에 올린 뒤 그 AI 에 요청을 보내 정리합니다.",
+        onPick = { pickLecture = false; requestLecture(it) }, onDismiss = { pickLecture = false },
+    )
+    if (pickSend) AiChoiceDialog(
+        "어느 AI 에 요청할까요?", sendChoices,
+        onPick = { pickSend = false; sendSummary(it.substringAfter(':')) }, onDismiss = { pickSend = false },
+    )
 
     if (confirmDelete) {
         AlertDialog(
@@ -200,16 +249,17 @@ fun SessionDetailScreen(sessionId: Long, onBack: () -> Unit, openNote: (Int) -> 
 @Composable
 private fun AiStatusBar(
     status: String, error: String?, blockReason: String?, hasResult: Boolean,
-    connector: Boolean, onSync: () -> Unit, onRequest: () -> Unit,
+    via: String, loggedIn: Boolean, onSync: () -> Unit, onSend: () -> Unit, onRequest: () -> Unit,
 ) {
     val ctx = LocalContext.current
     val settings = remember { AppSettings(ctx) }
-    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val connector = via.startsWith("ai:") && loggedIn
+    val aiName = (if (connector) AiProviders.connector(via.substringAfter(':'))?.name else Via.api(via)?.let { AiProviders.api(it)?.name }) ?: "AI"
     val (bg, text) = when (status) {
         AiStatus.PROCESSING -> MaterialTheme.colorScheme.primaryContainer to
-            if (connector) "녹음을 전사하고 노트를 스터디노트 서버에 올리는 중…" else "AI가 수업을 정리하고 있습니다… (녹음 전사 → 요약 → 문제 출제)"
+            if (connector) "녹음을 전사하고 노트를 스터디노트 서버에 올리는 중…" else "${aiName}가 수업을 정리하고 있습니다… (녹음 전사 → 요약 → 문제 출제)"
         AiStatus.QUEUED -> MaterialTheme.colorScheme.secondaryContainer to
-            "${if (connector) "서버에 올리기 예약됨" else "AI 정리 예약됨"} · ${error ?: blockReason ?: "곧 처리됩니다"}"
+            "${if (connector) "서버에 올리기 예약됨 ($aiName 가 정리)" else "$aiName 정리 예약됨"} · ${error ?: blockReason ?: "곧 처리됩니다"}"
         AiStatus.WAITING -> MaterialTheme.colorScheme.secondaryContainer to
             "노트를 서버에 올렸습니다 · ${ServerSyncWorker.waitingMessage(settings)}"
         AiStatus.ERROR -> MaterialTheme.colorScheme.errorContainer to "AI 정리 실패: ${error ?: "알 수 없는 오류"}"
@@ -221,20 +271,17 @@ private fun AiStatusBar(
         Icon(Icons.Default.AutoAwesome, null)
         Spacer(Modifier.width(8.dp))
         Text(text, Modifier.weight(1f))
-        if (connector && status == AiStatus.WAITING) {
-            TextButton(onClick = {
-                clipboard.setText(androidx.compose.ui.text.AnnotatedString(ServerSyncWorker.requestText(settings)))
-                android.widget.Toast.makeText(ctx, "요청 문구를 복사했습니다. Claude 에 붙여 넣으세요", android.widget.Toast.LENGTH_SHORT).show()
-            }) { Text("요청 문구 복사") }
+        if (loggedIn && status == AiStatus.WAITING) {
+            FilledTonalButton(onClick = onSend) { Text("AI 에 요청 보내기") }
+            Spacer(Modifier.width(4.dp))
         }
-        if (connector && (status == AiStatus.WAITING || status == AiStatus.DONE)) {
+        if (loggedIn && (status == AiStatus.WAITING || (connector && status == AiStatus.DONE))) {
             TextButton(onClick = onSync) { Text("결과 확인") }
         }
         if (status != AiStatus.PROCESSING && status != AiStatus.QUEUED) {
             Button(onClick = onRequest) {
                 Text(when {
-                    connector && status == AiStatus.WAITING -> "다시 올리기"
-                    connector -> if (hasResult) "다시 올려 정리" else "서버에 올리기"
+                    status == AiStatus.WAITING -> "다시 올리기"
                     else -> if (hasResult) "다시 정리" else "AI 정리 요청"
                 })
             }
@@ -412,10 +459,13 @@ private fun QuizTab(
     questions: List<QuizQuestion>,
     enabled: Boolean,
     onAnswer: (QuizQuestion, Boolean) -> Unit,
-    onMore: (Int, String) -> Unit,
+    quizChoices: List<AiChoice>,
+    onMore: (Int, String, String) -> Unit,
     blockReason: String?,
-    connector: Boolean,
 ) {
+    val ctx = LocalContext.current
+    val settings = remember { AppSettings(ctx) }
+    var requestedVia by remember { mutableStateOf("") }
     var showMore by remember { mutableStateOf(false) }
     var requested by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -427,7 +477,7 @@ private fun QuizTab(
                 Button(enabled = enabled, onClick = { showMore = true }) { Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(4.dp)); Text("문제 더 만들기") }
             }
             if (requested) Text(
-                if (connector) "Claude 에게 요청을 남겼습니다. Claude 에서 \"스터디노트에서 대기 중인 노트 정리해 줘\" 라고 하면 문제가 추가되고, 앱이 가져옵니다."
+                if (requestedVia.startsWith("ai:")) "서버에 요청을 남기고 AI 앱에 보냈습니다. 그 AI 가 문제를 더하면 앱으로 돌아왔을 때 가져옵니다."
                 else "새 문제 출제를 예약했습니다. ${blockReason ?: "곧 추가됩니다."}",
                 color = MaterialTheme.colorScheme.secondary,
             )
@@ -439,6 +489,7 @@ private fun QuizTab(
     if (showMore) {
         var count by remember { mutableIntStateOf(5) }
         var diff by remember { mutableStateOf("보통") }
+        var pick by remember { mutableStateOf(defaultChoice(settings, quizChoices)) }
         AlertDialog(
             onDismissRequest = { showMore = false },
             title = { Text("문제 더 만들기") },
@@ -450,11 +501,21 @@ private fun QuizTab(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("쉬움", "보통", "어려움").forEach { d -> FilterChip(diff == d, { diff = d }, label = { Text(d) }) }
                     }
-                    Text(if (connector) "서버에 요청을 남기면 Claude 가 커넥터로 문제를 더합니다." else "Wi-Fi에 연결되어 있고 수업 시간이 아닐 때 처리됩니다.",
-                        style = MaterialTheme.typography.bodySmall)
+                    Text("만들 AI", style = MaterialTheme.typography.labelLarge)
+                    AiPickerField(quizChoices, pick, { pick = it })
+                    Text(
+                        when {
+                            quizChoices.isEmpty() -> "설정에서 AI API 키를 넣으세요 (커넥터로 정리한 수업은 AI 앱에도 부탁할 수 있습니다)."
+                            pick?.startsWith("ai:") == true -> "서버에 요청을 남기고 그 AI 앱에 보냅니다. AI 가 커넥터로 문제를 더합니다."
+                            else -> "Wi-Fi에 연결되어 있고 수업 시간이 아닐 때 처리됩니다."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             },
-            confirmButton = { Button(onClick = { onMore(count, diff); requested = true; showMore = false }) { Text("요청") } },
+            confirmButton = {
+                Button(enabled = pick != null, onClick = { pick?.let { onMore(count, diff, it); requestedVia = it }; requested = true; showMore = false }) { Text("요청") }
+            },
             dismissButton = { TextButton(onClick = { showMore = false }) { Text("취소") } },
         )
     }

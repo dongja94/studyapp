@@ -61,16 +61,32 @@ if (!db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'sso_su
 }
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_sso_sub ON users(sso_sub) WHERE sso_sub IS NOT NULL');
 
-// Claude 커넥터 로그인 계정(관리 계정): 학생(member)이 정한 관리 계정(manager)으로 로그인한 Claude 가
-// MCP 도구에 학생 ID 를 넘겨 그 학생의 노트를 읽고 정리를 저장할 수 있다. 학생이 정하고 학생이 해제한다 (관리 계정도 해제 가능)
+// AI 커넥터 로그인 계정(관리 계정): 학생(member)이 정한 관리 계정(manager)으로 연결한 AI(Claude·ChatGPT·Gemini)가
+// MCP 도구에 학생 ID 를 넘겨 그 학생의 노트를 읽고 정리를 저장할 수 있다. 학생이 정하고 학생이 해제한다 (관리 계정도 해제 가능).
+// 학생 한 명이 관리 계정을 여러 개(학원·집 등, 최대 10개) 정할 수 있다 (풀고의 user_connectors 와 같은 방식)
 db.exec(`
   CREATE TABLE IF NOT EXISTS delegations (
-    member_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    member_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     manager_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (member_id, manager_id)
   );
-  CREATE INDEX IF NOT EXISTS delegations_manager ON delegations(manager_id);
 `);
+// 예전 표(학생당 관리 계정 하나: member_id 만 기본 키)를 여러 개 되는 표로 옮긴다
+if (!db.prepare('PRAGMA table_info(delegations)').all().some((c) => c.name === 'manager_id' && c.pk > 0)) {
+  db.exec(`BEGIN;
+    CREATE TABLE delegations_new (
+      member_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      manager_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (member_id, manager_id)
+    );
+    INSERT INTO delegations_new (member_id, manager_id, created_at) SELECT member_id, manager_id, created_at FROM delegations;
+    DROP TABLE delegations;
+    ALTER TABLE delegations_new RENAME TO delegations;
+    COMMIT;`);
+}
+db.exec('CREATE INDEX IF NOT EXISTS delegations_manager ON delegations(manager_id)');
 
 export const now = () => Date.now();
 

@@ -95,8 +95,9 @@ object SsoLogin {
             _state.value = try {
                 val settings = AppSettings(app)
                 StudyServer(settings).ssoExchange(code, verifier, REDIRECT)
-                ServerSyncWorker.schedulePeriodic(app)
                 ServerSyncWorker.syncNow(app)
+                runCatching { StudyServer(settings).syncConnectedAis() }   // 커넥터가 연결된 AI 를 켠다
+                PushRegistrar.register(app)
                 State.Done(settings.serverUser)
             } catch (e: Exception) {
                 State.Failed(e.message ?: "로그인하지 못했습니다")

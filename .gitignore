@@ -4,3 +4,6 @@ local.properties
 .idea/
 *.iml
 .kotlin/
+
+# Firebase 설정 (앱 푸시) — 각자 Firebase 콘솔에서 받는다
+app/google-services.json

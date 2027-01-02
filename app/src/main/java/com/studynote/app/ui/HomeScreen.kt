@@ -114,6 +114,7 @@ fun HomeScreen(
                     TextButton(onClick = openTimetable) {
                         Icon(Icons.Default.CalendarMonth, null); Spacer(Modifier.width(4.dp)); Text("시간표")
                     }
+                    RefreshAiButton()   // 푸시가 안 왔을 때 AI 정리 가져오기
                     IconButton(onClick = openSettings) { Icon(Icons.Default.Settings, "설정") }
                 },
             )

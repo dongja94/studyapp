@@ -55,14 +55,18 @@ object AiPolicy {
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
-    /** 정리 방식에 필요한 설정이 되어 있는지 (API 키 또는 서버 로그인) */
-    fun configured(settings: AppSettings) = if (settings.connectorMode) settings.serverLoggedIn else settings.apiKey.isNotBlank()
+    /** 고른 AI(via)에 필요한 설정이 되어 있는지 (그 회사 API 키, 또는 커넥터면 서버 로그인) */
+    fun configured(settings: AppSettings, via: String = settings.summaryVia) =
+        if (Via.connector(via) != null) settings.serverLoggedIn
+        else Via.api(via)?.let { settings.apiKeyOf(it).isNotBlank() } ?: false
 
     /** AI 처리를 지금 할 수 없는 이유. null 이면 가능 */
-    suspend fun blockReason(ctx: Context, checkNetwork: Boolean = true): String? {
+    suspend fun blockReason(ctx: Context, checkNetwork: Boolean = true, via: String? = null): String? {
         val settings = AppSettings(ctx)
-        if (!configured(settings)) {
-            return if (settings.connectorMode) "설정에서 스터디노트 서버에 로그인하세요 (Claude 커넥터 방식)" else "설정에서 Claude API 키를 입력하세요"
+        val v = via ?: settings.summaryVia
+        if (!configured(settings, v)) {
+            return if (Via.connector(v) != null) "설정에서 스터디노트 서버에 로그인하세요 (AI 커넥터 방식)"
+            else "설정에서 ${Via.api(v)?.let { AiProviders.api(it)?.name } ?: "AI"} API 키를 입력하세요"
         }
         if (RecordingController.isRecording) return "녹음 중에는 AI 처리를 하지 않습니다"
         if (ActiveClass.openNoteSessionId != null) return "필기 중에는 AI 처리를 하지 않습니다"
@@ -93,23 +97,25 @@ object AiScheduler {
         .build()
 
     /** 수업 정리 예약. 조건(Wi-Fi, 수업 끝남)이 맞으면 WorkManager 가 자동 실행 */
-    suspend fun enqueueLecture(ctx: Context, sessionId: Long) {
+    /** [via]: "api:<p>" | "ai:<k>". 없으면 설정의 자동 정리 AI */
+    suspend fun enqueueLecture(ctx: Context, sessionId: Long, via: String? = null) {
         AppDatabase.get(ctx).sessions().setAiStatus(sessionId, AiStatus.QUEUED)
+        AppSettings(ctx).let { it.setSessionVia(sessionId, via ?: it.summaryVia) }
         val req = OneTimeWorkRequestBuilder<AiWorker>()
             .setConstraints(constraints())
             .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.MINUTES)
-            .setInputData(workDataOf("kind" to KIND_LECTURE, "sessionId" to sessionId))
+            .setInputData(workDataOf("kind" to KIND_LECTURE, "sessionId" to sessionId, "via" to via))
             .addTag("ai")
             .build()
         WorkManager.getInstance(ctx).enqueueUniqueWork("ai-lecture-$sessionId", ExistingWorkPolicy.REPLACE, req)
     }
 
-    fun enqueueMoreQuiz(ctx: Context, sessionId: Long, count: Int, difficulty: String) {
+    fun enqueueMoreQuiz(ctx: Context, sessionId: Long, count: Int, difficulty: String, via: String? = null) {
         val req = OneTimeWorkRequestBuilder<AiWorker>()
             .setConstraints(constraints())
             .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.MINUTES)
             .setInputData(
-                workDataOf("kind" to KIND_MORE_QUIZ, "sessionId" to sessionId, "count" to count, "difficulty" to difficulty)
+                workDataOf("kind" to KIND_MORE_QUIZ, "sessionId" to sessionId, "count" to count, "difficulty" to difficulty, "via" to via)
             )
             .addTag("ai")
             .build()

@@ -1,4 +1,4 @@
-// OAuth 2.1 (PKCE, 동적 클라이언트 등록) — claude.ai 커스텀 커넥터가 이 서버의 MCP(/mcp)에 로그인하는 데 쓴다.
+// OAuth 2.1 (PKCE, 동적 클라이언트 등록) — Claude·ChatGPT·Gemini 의 커스텀 커넥터가 이 서버의 MCP(/mcp)에 로그인하는 데 쓴다.
 // (privateebook 서버의 oauth.js 를 바탕으로 함)
 // 발급한 토큰(kind='oauth')은 /mcp 에서만 통하고 /api 에서는 통하지 않는다.
 import crypto from 'node:crypto';
@@ -60,6 +60,10 @@ const registers = new Map(); // IP → { count, until }
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sha256url = (s) => crypto.createHash('sha256').update(s).digest('base64url');
+
+// 동적 등록 때 클라이언트가 보내는 client_name 으로 어느 AI 인지 안다 (Gemini 는 "Google" 로 온다)
+export const aiLabel = (n) => (/claude/i.test(n) ? 'Claude' : /chatgpt|openai/i.test(n) ? 'ChatGPT' : /gemini|google/i.test(n) ? 'Gemini' : n);
+export const aiKey = (n) => ({ Claude: 'claude', ChatGPT: 'chatgpt', Gemini: 'gemini' }[aiLabel(n)] || null);
 
 function okRedirect(u) {
   try {
@@ -146,11 +150,11 @@ export function oauthRoutes(ctx) {
   }
 
   // ----- 동의 화면 -----
-  function page(res, { title, body, formTarget }) {
-    const html = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  function page(res, { title, body, formTarget, head = '' }) {
+    const html = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${head}
 <title>${esc(title)} · 스터디노트</title><link rel="stylesheet" href="/style.css"><link rel="icon" href="/icon.svg"></head>
 <body class="oauth-page"><main class="oauth-box"><div class="oauth-brand"><img src="/icon.svg" alt=""><span>스터디노트</span></div>${body}</main></body></html>`;
-    // 동의한 뒤 Claude 로 돌아가는 주소로 폼을 보낼 수 있게 한다
+    // 동의한 뒤 AI 로 돌아가는 주소로 폼을 보낼 수 있게 한다
     res.setHeader('content-security-policy',
       `default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'${formTarget ? ` ${formTarget}` : ''}`);
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
@@ -182,7 +186,7 @@ export function oauthRoutes(ctx) {
       body: `<h1>${esc(r.clientName)} 에 연결할까요?</h1>
 <p>허용하면 <strong>${esc(r.clientName)}</strong> 가 대화 중에 아래 일을 할 수 있습니다.</p>
 <ul class="oauth-scopes"><li>앱에서 올린 수업 노트(필기·칠판 사진·교재 표기·녹음 전사) 보기</li><li>수업 정리(요약·핵심·복습 카드·문제) 저장하기 — 앱이 가져가 보여 줍니다</li></ul>
-<p class="muted">노트를 지우거나 비밀번호를 바꾸는 일은 할 수 없습니다. 연결은 스터디노트 웹의 "Claude 연결" 에서 언제든 끊을 수 있습니다.</p>
+<p class="muted">노트를 지우거나 비밀번호를 바꾸는 일은 할 수 없습니다. 연결은 스터디노트 웹의 "AI 연결" 에서 언제든 끊을 수 있습니다.</p>
 ${who}${error ? `<p class="error">${esc(error)}</p>` : ''}
 <form method="post" action="/oauth/authorize"><input type="hidden" name="rid" value="${esc(rid)}">${login}
 <div class="row oauth-actions"><button class="btn" name="action" value="deny">거부</button><button class="btn primary" name="action" value="allow">허용</button></div></form>`,
@@ -221,14 +225,21 @@ ${who}${error ? `<p class="error">${esc(error)}</p>` : ''}
     const body = await readBody(req);
     const rid = String(body.rid || '');
     const r = requests.get(rid);
-    if (!r || r.exp < Date.now()) return errorPage(res, '시간이 지났습니다. Claude 에서 다시 연결하세요.');
+    if (!r || r.exp < Date.now()) return errorPage(res, '시간이 지났습니다. AI 앱에서 다시 연결하세요.');
+    // 302 대신 meta refresh: 폼 POST 뒤 302 가 다른 도메인으로 이어지면(Gemini: googleusercontent → google.com)
+    // CSP form-action 에 막혀 연결이 끝나지 않는다. meta refresh 는 form-action 대상이 아니다
     const finish = (params) => {
       requests.delete(rid);
       const u = new URL(r.redirectUri);
       for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
       if (r.state) u.searchParams.set('state', r.state);
-      res.writeHead(302, { location: u.toString(), 'cache-control': 'no-store' });
-      res.end();
+      const url = u.toString();
+      page(res, {
+        title: params.error ? '거부함' : '연결됨',
+        head: `<meta http-equiv="refresh" content="0;url=${esc(url)}">`,
+        body: `<h1>${params.error ? '연결을 거부했습니다' : '연결했습니다'}</h1><p>${esc(r.clientName)} 로 돌아가는 중…</p>
+<div class="row oauth-actions"><a class="btn primary" href="${esc(url)}">돌아가기</a></div>`,
+      });
     };
     if (body.action !== 'allow') return finish({ error: 'access_denied' });
     const user = getAuth(req)?.user;
@@ -299,7 +310,7 @@ ${who}${error ? `<p class="error">${esc(error)}</p>` : ''}
       if (row.grant_id) q.touchGrant.run(t, row.grant_id);
     }
     // 관리자라도 AI 에게는 일반 사용자 권한만 준다
-    return { user: { id: row.id, username: row.username, name: row.name || '', isAdmin: false }, kind: row.kind, clientName: row.token_name || 'Claude' };
+    return { user: { id: row.id, username: row.username, name: row.name || '', isAdmin: false }, kind: row.kind, clientName: row.token_name || 'AI' };
   }
 
   function unauthorized(req, res) {
@@ -309,8 +320,11 @@ ${who}${error ? `<p class="error">${esc(error)}</p>` : ''}
     });
   }
 
-  // 웹 "AI 연결" 화면용
-  const listGrants = (auth) => q.grantsOf.all(auth.user.id).map((g) => ({ id: g.id, name: g.client_name, createdAt: g.created_at, lastUsed: g.last_used }));
+  // 웹 "AI 연결" 화면·앱 설정용
+  const listGrants = (auth) => q.grantsOf.all(auth.user.id).map((g) => ({ id: g.id, name: g.client_name, ai: aiKey(g.client_name), createdAt: g.created_at, lastUsed: g.last_used }));
+  // 커넥터가 연결된 AI (claude | chatgpt | gemini). 커넥터 로그인 계정(관리 계정)의 연결도 센다
+  const connectedAis = (userIds) => [...new Set(userIds.filter(Boolean)
+    .flatMap((id) => q.grantsOf.all(id).map((g) => aiKey(g.client_name)).filter(Boolean)))];
   function dropGrant(auth, id) {
     const r = q.deleteGrant.run(Number(id), auth.user.id);
     if (!r.changes) fail(404, '연결이 없습니다');
@@ -351,5 +365,5 @@ ${who}${error ? `<p class="error">${esc(error)}</p>` : ''}
     return false;
   }
 
-  return { handle, mcpAuth, unauthorized, cors, readBody, listGrants, dropGrant };
+  return { handle, mcpAuth, unauthorized, cors, readBody, listGrants, dropGrant, connectedAis };
 }

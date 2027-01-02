@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.studynote.app.ai.AiProviders
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -11,23 +12,104 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * 앱 설정. Claude API 키는 Android Keystore(AES-GCM)로 암호화해서 저장한다.
+ * 앱 설정. AI API 키(Claude·GPT·Gemini)는 Android Keystore(AES-GCM)로 암호화해서 이 기기에만 저장한다 (서버로 보내지 않음).
  */
 class AppSettings(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
-    var apiKey: String
-        get() = prefs.getString(KEY_API, null)?.let { decrypt(it) } ?: ""
+    // ---------- API 키 방식 (회사마다 키·모델) ----------
+    /** Claude 키는 예전 버전과 같은 자리(apiKeyEnc)에 둔다 */
+    private fun keyPref(p: String) = if (p == "claude") KEY_API else "$KEY_API.$p"
+    private fun modelPref(p: String) = if (p == "claude") "model" else "model.$p"
+
+    fun apiKeyOf(p: String): String = prefs.getString(keyPref(p), null)?.let { decrypt(it) } ?: ""
+    fun setApiKey(p: String, value: String) {
+        prefs.edit().putString(keyPref(p), if (value.isBlank()) null else encrypt(value.trim())).apply()
+    }
+
+    fun modelOf(p: String): String {
+        val models = AiProviders.api(p)?.models ?: return ""
+        val m = prefs.getString(modelPref(p), null)
+        if (models.any { it.id == m }) return m!!
+        // 예전 버전의 Claude 모델 (기본 claude-opus-5-5 였음) → 같은 계열의 지금 모델
+        if (p == "claude" && m != null) models.firstOrNull { it.id.startsWith(m.substringBeforeLast('-').substringBeforeLast('-')) }?.let { return it.id }
+        return models.first().id
+    }
+    fun setModel(p: String, model: String) = prefs.edit().putString(modelPref(p), model).apply()
+
+    /** 키를 넣은 API 들 */
+    val apiList: List<String> get() = AiProviders.API.map { it.key }.filter { apiKeyOf(it).isNotBlank() }
+
+    /** 마지막으로 고른 API */
+    var lastApi: String
+        get() = prefs.getString("apiAi", null)?.takeIf { it in apiList } ?: apiList.firstOrNull() ?: "claude"
+        set(value) = prefs.edit().putString("apiAi", value).apply()
+
+    fun apiLabel(p: String) = "${AiProviders.api(p)?.name ?: p} (${modelOf(p).removePrefix("claude-")})"
+
+    // ---------- 커넥터 방식 (쓰는 AI 앱) ----------
+    /** 마지막으로 고른 커넥터 AI */
+    var provider: String
+        get() = prefs.getString("ai", null)?.takeIf { AiProviders.connector(it) != null } ?: "claude"
         set(value) {
-            prefs.edit().putString(KEY_API, if (value.isBlank()) null else encrypt(value.trim())).apply()
+            prefs.edit().putString("ai", value).apply()
+            if (value !in enabledAis) enabledAis = enabledAis + value
         }
 
-    /** AI 정리 방식: API(기기에서 Claude API 키로 바로) | CONNECTOR(스터디노트 서버에 올리고 Claude 커넥터가 정리) */
-    var aiMode: String
-        get() = prefs.getString("aiMode", MODE_API) ?: MODE_API
-        set(value) = prefs.edit().putString("aiMode", value).apply()
+    /** 쓰는 커넥터 AI 들 (비면 마지막으로 고른 것 하나) */
+    var enabledAis: List<String>
+        get() {
+            val v = prefs.getString("ais", null)?.split(',')?.filter { AiProviders.connector(it) != null }.orEmpty()
+            return v.ifEmpty { listOf(prefs.getString("ai", null)?.takeIf { AiProviders.connector(it) != null } ?: "claude") }
+        }
+        set(list) {
+            val v = AiProviders.CONNECTOR.map { it.key }.filter { it in list }
+            prefs.edit().putString("ais", v.joinToString(",")).apply()
+            if (v.isNotEmpty() && prefs.getString("ai", null) !in v) prefs.edit().putString("ai", v.first()).apply()
+        }
 
-    val connectorMode get() = aiMode == MODE_CONNECTOR
+    /** 서버에 커넥터가 연결된 AI (설정 화면에 '연결됨' 으로 보인다) */
+    var connectedAis: List<String>
+        get() = prefs.getString("aisConnected", "")!!.split(',').filter { it.isNotBlank() }
+        set(value) = prefs.edit().putString("aisConnected", value.joinToString(",")).apply()
+
+    /**
+     * 서버에 연결된 AI 를 처음 보면 쓰는 AI 에 자동으로 더한다 (한 번만: 사용자가 끄면 다시 켜지 않는다).
+     * 새로 켠 것을 돌려준다.
+     */
+    fun syncConnectedAis(keys: List<String>): List<String> {
+        connectedAis = keys
+        val seen = prefs.getString("aisSeen", "")!!.split(',').filter { it.isNotBlank() }
+        val fresh = keys.filter { AiProviders.connector(it) != null && it !in seen }
+        if (fresh.isEmpty()) return emptyList()
+        val before = enabledAis
+        val had = prefs.getString("ais", null) != null
+        val base = if (had || provider in keys) before else emptyList()
+        enabledAis = base + fresh
+        prefs.edit().putString("aisSeen", (seen + fresh).joinToString(",")).apply()
+        return fresh.filter { it !in before }
+    }
+
+    /** Gemini 처럼 질문을 채워 열 수 없는 AI 의 '붙여넣기 안내' 를 다시 보지 않기 */
+    fun pasteHintSkipped(k: String) = prefs.getBoolean("pasteHint.$k", false)
+    fun skipPasteHint(k: String) = prefs.edit().putBoolean("pasteHint.$k", true).apply()
+
+    // ---------- 수업 정리 ----------
+    /**
+     * 수업이 끝나면 자동으로 정리할 AI: "api:<p>"(키로 바로) 또는 "ai:<k>"(서버에 올리고 그 AI 가 커넥터로 정리).
+     * 예전 버전의 aiMode(API | CONNECTOR) 를 이어받는다.
+     */
+    var summaryVia: String
+        get() = prefs.getString("summaryVia", null)
+            ?: if (prefs.getString("aiMode", MODE_API) == MODE_CONNECTOR) "ai:claude" else "api:claude"
+        set(value) = prefs.edit().putString("summaryVia", value).apply()
+
+    /** 이 수업의 정리를 마지막으로 어느 AI 로 요청했는지 (화면 안내용) */
+    fun sessionVia(sessionId: Long): String = prefs.getString("via_$sessionId", null) ?: summaryVia
+    fun setSessionVia(sessionId: Long, via: String) = prefs.edit().putString("via_$sessionId", via).apply()
+
+    /** 자동 정리가 커넥터 방식인가 */
+    val connectorMode get() = summaryVia.startsWith("ai:")
 
     var serverUrl: String
         get() = prefs.getString("serverUrl", DEFAULT_SERVER) ?: DEFAULT_SERVER
@@ -44,15 +126,22 @@ class AppSettings(context: Context) {
         get() = prefs.getString("serverUser", "") ?: ""
         set(value) = prefs.edit().putString("serverUser", value).apply()
 
-    /** 스터디노트 서버의 내 ID (Claude 에 알려 주는 ID) */
+    /** 스터디노트 서버의 내 ID (AI 에 알려 주는 ID) */
     var serverUsername: String
         get() = prefs.getString("serverUsername", "") ?: ""
         set(value) = prefs.edit().putString("serverUsername", value).apply()
 
-    /** Claude 커넥터 로그인 계정 (관리 계정) ID. 비면 내 계정으로 연결. 서버 값을 따라 저장해 둔다 */
+    /** AI 커넥터 로그인 계정(관리 계정) ID 들을 쉼표로 ("academy, mom"). 비면 내 계정으로 연결. 서버 값을 따라 저장해 둔다 */
     var connectorManager: String
         get() = prefs.getString("connectorManager", "") ?: ""
         set(value) = prefs.edit().putString("connectorManager", value).apply()
+
+    val connectorManagers: List<String> get() = connectorManager.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+
+    /** 서버에 등록한 푸시 토큰 (로그인·토큰이 바뀌면 다시 등록) */
+    var pushRegistered: String
+        get() = prefs.getString("pushRegistered", "") ?: ""
+        set(value) = prefs.edit().putString("pushRegistered", value).apply()
 
     val serverLoggedIn get() = serverToken.isNotBlank()
 
@@ -64,10 +153,6 @@ class AppSettings(context: Context) {
     /** 서버에서 가져온 정리의 판 번호 (새 판이 있을 때만 다시 받는다) */
     fun syncedVersion(sessionId: Long): Int = prefs.getInt("srvver_$sessionId", 0)
     fun setSyncedVersion(sessionId: Long, v: Int) = prefs.edit().putInt("srvver_$sessionId", v).apply()
-
-    var model: String
-        get() = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
-        set(value) = prefs.edit().putString("model", value.ifBlank { DEFAULT_MODEL }).apply()
 
     /** 시간표상 수업 시간에는 AI 처리를 미룬다 */
     var blockAiDuringClass: Boolean
@@ -133,7 +218,6 @@ class AppSettings(context: Context) {
     }.getOrNull()
 
     companion object {
-        const val DEFAULT_MODEL = "claude-opus-5-5"
         private const val KEY_API = "apiKeyEnc"
         private const val KEY_SERVER_TOKEN = "serverTokenEnc"
         const val MODE_API = "API"

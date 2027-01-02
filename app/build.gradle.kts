@@ -5,6 +5,14 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+// 앱 푸시(FCM): Firebase 콘솔에서 받은 google-services.json 을 app/ 폴더에 두면 켜진다.
+// 없으면 푸시 없이 빌드된다 (AI 커넥터 정리는 앱으로 돌아올 때·15분마다 가져옴).
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+} else {
+    logger.warn("app/google-services.json 이 없어 푸시 알림 없이 빌드합니다")
+}
+
 android {
     namespace = "com.studynote.app"
     compileSdk = 36
@@ -13,8 +21,8 @@ android {
         applicationId = "com.studynote.app"
         minSdk = 29          // Galaxy Tab S6 Lite 이상 (Android 10+)
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.4.1"
+        versionCode = 8
+        versionName = "1.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // 갤럭시 탭은 ARM 기기이므로 x86 네이티브 라이브러리 제외 (APK 용량 절감)
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
@@ -102,4 +110,8 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
+
+    // 앱 푸시: AI 가 커넥터로 정리를 저장하면 서버가 알린다 (google-services.json 이 있을 때만 동작)
+    implementation(platform("com.google.firebase:firebase-bom:33.12.0"))
+    implementation("com.google.firebase:firebase-messaging")
 }
